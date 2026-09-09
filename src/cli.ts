@@ -794,6 +794,10 @@ export function buildCli() {
     return raw == null || raw.trim() === '' ? undefined : parseTasteCeiling(raw);
   }
 
+  function envTasteIncludeVideo(): boolean {
+    return process.env.FT_TASTE_INCLUDE_VIDEO === '1';
+  }
+
   function readTasteAssetList(filePath: string): string[] {
     let parsed: unknown;
     try {
@@ -823,7 +827,8 @@ export function buildCli() {
     const suffix = summary.stopReason === 'complete' ? '' : `; stopped at ${summary.stopReason}`;
     process.stderr.write(
       `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.skipped} skipped, `
-      + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / ${counts.videos} video${suffix}\n`,
+      + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
+      + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
     );
     if (summary.costUsd > 0) process.stderr.write(`  Taste cost: $${summary.costUsd.toFixed(2)}\n`);
     if (summary.stopDetail) process.stderr.write(`  Taste stop: ${summary.stopDetail}\n`);
@@ -1026,6 +1031,7 @@ export function buildCli() {
               engine: engineOverride,
               maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
               maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+              includeVideo: envTasteIncludeVideo(),
             });
           }
         } else {
@@ -1172,6 +1178,7 @@ export function buildCli() {
               engine: engineOverride,
               maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
               maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+              includeVideo: envTasteIncludeVideo(),
             });
           }
         }
@@ -1425,6 +1432,7 @@ export function buildCli() {
     .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
+    .option('--include-video', 'Include downloaded video clips (default: stills only)', false)
     .addOption(engineOption())
     .action(safe(async (options) => {
       if (!requireData()) return;
@@ -1438,6 +1446,7 @@ export function buildCli() {
         ...(options.retagStale ? { retagStale: true } : {}),
         ...(options.retagLegacy ? { retagLegacy: true } : {}),
         ...(options.retryUnknown ? { retryUnknown: true } : {}),
+        ...(options.includeVideo ? { includeVideo: true } : {}),
         ...(options.engine ? { engine: String(options.engine) } : {}),
       });
       if (summary.dryRun) {
@@ -1447,6 +1456,7 @@ export function buildCli() {
         } else {
           process.stdout.write(
             `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `
+            + `${summary.worklistCounts.parkedVideos} parked video, `
             + `${summary.worklistCounts.pendingMp4} pending mp4; ${summary.worklistCounts.skippedProfile} profile skipped.\n`,
           );
         }

@@ -114,6 +114,8 @@ export interface BuildWorklistOptions {
   vocabularyHash?: string | null;
   retagStale?: boolean;
   retagLegacy?: boolean;
+  /** Include downloaded video clips; stills are the default arrival pass. */
+  includeVideo?: boolean;
   assets?: string[];
   skipList?: TasteSkipEntry[];
   skipEntries?: TasteSkipEntry[];
@@ -125,6 +127,8 @@ export interface BuildWorklistOptions {
 export interface WorklistCounts {
   stills: number;
   videos: number;
+  /** Downloaded clips held out by the stills-only default. */
+  parkedVideos: number;
   pendingMp4: number;
   quoted: number;
   skippedProfile: number;
@@ -456,7 +460,7 @@ export function buildWorklist(
   // them from the manifest itself so a dry run explains the full exclusion,
   // even when a bookmark is otherwise media-free.
   let profileSkipped = profile.size;
-  const counts: WorklistCounts = { stills: 0, videos: 0, pendingMp4: 0, quoted: 0, skippedProfile: profile.size };
+  const counts: WorklistCounts = { stills: 0, videos: 0, parkedVideos: 0, pendingMp4: 0, quoted: 0, skippedProfile: profile.size };
 
   const maybeAdd = (
     source: NormalizedMediaSource,
@@ -526,6 +530,10 @@ export function buildWorklist(
 
     if (seenAssets.has(candidate.assetKey)) return;
     seenAssets.add(candidate.assetKey);
+    if (candidate.mediaKind === 'video' && !options.includeVideo) {
+      counts.parkedVideos += 1;
+      return;
+    }
     worklist.push(candidate);
     if (candidate.mediaKind === 'video') counts.videos += 1;
     else counts.stills += 1;
@@ -728,6 +736,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     vocabularyHash,
     retagStale: options.retagStale,
     retagLegacy: options.retagLegacy,
+    includeVideo: options.includeVideo,
     assets: options.assets,
     skipList,
     existingRows,

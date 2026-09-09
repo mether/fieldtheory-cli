@@ -56,7 +56,7 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft sync --gaps` | Backfill quoted tweets, expand truncated/X Article text, enrich linked articles, and fill any media gaps (media fetched here is tagged on the next `ft sync --classify`) |
 | `ft sync --folders` | Also sync X bookmark folder tags (read-only mirror of X state) |
 | `ft sync --folder <name>` | Sync a single folder by name (exact or unambiguous prefix) |
-| `ft sync --classify` | Sync, fetch media, and run the taste vision pass for downloaded assets (regardless of new bookmark count) |
+| `ft sync --classify` | Sync, fetch media, and run the stills-only taste vision pass for downloaded assets (regardless of new bookmark count); set `FT_TASTE_INCLUDE_VIDEO=1` to include clips |
 | `ft sync --api` | Sync via OAuth API (cross-platform) |
 | `ft auth` | Set up OAuth for API-based sync (optional) |
 
@@ -83,7 +83,7 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
 | `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
-| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract; supports bounded dry runs, retries, and explicit re-tag flags |
+| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract (stills by default; `--include-video` opts clips in); supports bounded dry runs, retries, and explicit re-tag flags |
 | `ft taste export [--out <path>]` | Export durable per-asset taste rows as JSONL |
 | `ft taste import <path>` | Restore taste rows from JSONL; legacy corpus imports use `--crosswalk <path> --corpus <path> [--db <path>]` |
 | `ft model` | View or change the default LLM engine |

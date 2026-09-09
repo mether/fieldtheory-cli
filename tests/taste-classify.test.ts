@@ -89,11 +89,29 @@ test('tweet and quoted media produce stills, one video, and its cover reference'
     manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
     manifest('q1', 'qp', '/tmp/q1-photo.jpg'),
   ];
-  const result = buildWorklist(books as never, entries);
+  const result = buildWorklist(books as never, entries, { includeVideo: true });
   assert.equal(result.worklist.length, 4);
   const clip = result.worklist.find((entry) => entry.mediaKind === 'video');
   assert.equal(clip?.coverOf, 'tweet-b1-cover');
   assert.equal(result.worklist.filter((entry) => entry.quoted).length, 1);
+});
+
+test('stills-only worklist parks downloaded clips and excludes their keys', () => {
+  const books = [bookmark('b1', [photo('p1'), video('preview', [variant('mp4', 500)])])];
+  const entries = [
+    manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg'),
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+  ];
+  const result = buildWorklist(books as never, entries);
+  assert.equal(result.worklist.filter((entry) => entry.mediaKind === 'video').length, 0);
+  assert.equal(result.counts.videos, 0);
+  assert.equal(result.counts.parkedVideos, 1);
+  assert.deepEqual(result.worklist.map((entry) => entry.assetKey), ['tweet-b1-a']);
+  const optedIn = buildWorklist(books as never, entries, { includeVideo: true });
+  assert.equal(optedIn.counts.videos, 1);
+  assert.equal(optedIn.counts.parkedVideos, 0);
+  assert.deepEqual(optedIn.worklist.map((entry) => entry.assetKey), ['tweet-b1-a', 'tweet-b1-clip']);
 });
 
 test('video preview is pending_mp4 until the selected mp4 downloads, then becomes video', () => {
@@ -109,7 +127,7 @@ test('video preview is pending_mp4 until the selected mp4 downloads, then become
   const arrived = buildWorklist(books as never, [
     manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
     manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
-  ]);
+  ], { includeVideo: true });
   assert.equal(arrived.worklist.length, 1);
   assert.equal(arrived.worklist[0]?.mediaKind, 'video');
   assert.equal(arrived.worklist[0]?.coverOf, 'tweet-b1-cover');
@@ -123,7 +141,7 @@ test('the same mp4 URL under two tweets has two asset identities', () => {
     manifest('tweet-b2', 'p2', '/tmp/tweet-b2-cover.jpg'),
     manifest('tweet-b2', 'shared', '/tmp/tweet-b2-b.mp4'),
   ];
-  const result = buildWorklist(books as never, entries);
+  const result = buildWorklist(books as never, entries, { includeVideo: true });
   assert.deepEqual(result.worklist.map((entry) => entry.assetKey), ['tweet-b1-a', 'tweet-b2-b']);
 });
 
@@ -280,7 +298,8 @@ test('dry run returns counts and never invokes the engine', async () => {
   }));
   assert.equal(result.dryRun, true);
   assert.equal(result.worklistCounts.stills, 1);
-  assert.equal(result.worklistCounts.videos, 1);
+  assert.equal(result.worklistCounts.videos, 0);
+  assert.equal(result.worklistCounts.parkedVideos, 1);
   assert.equal(calls, 0);
 });
 
