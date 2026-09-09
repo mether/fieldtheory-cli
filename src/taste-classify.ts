@@ -1,0 +1,946 @@
+/**
+ * Arrival-time taste worklist and resumable tagging loop.
+ *
+ * The media manifest is deliberately joined on tweetId + sourceUrl.  A
+ * source URL alone is not an identity: the same mp4 can be attached to two
+ * tweets, and quoted-tweet rows keep the bookmarking tweet's bookmarkId.
+ */
+
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { bookmarkMediaManifestPath, bookmarkFramesDir, twitterBookmarksCachePath, twitterBookmarksIndexPath } from './paths.js';
+import { readJson, readJsonLines } from './fs.js';
+import { openDb } from './db.js';
+import { ensureTasteSchema } from './bookmarks-db.js';
+import {
+  configureTasteStore,
+  flushTasteStore,
+  appendAttempt as defaultAppendAttempt,
+  appendResult as defaultAppendResult,
+  reconcileAttempts as defaultReconcileAttempts,
+  upsertRows as defaultUpsertRows,
+  type AttemptsReconciliation,
+  type TasteRowInput,
+} from './taste-store.js';
+import {
+  extractFrames as defaultExtractFrames,
+  type FrameExtractionOptions,
+  type FrameExtractionResult,
+} from './taste-frames.js';
+import {
+  loadTasteContract,
+  type JsonObject,
+  type LoadedTasteContract,
+  type MediaKind,
+} from './taste-contract.js';
+import {
+  runVisionCall as defaultRunVisionCall,
+  type VisionEngineName,
+  type VisionFailureClass,
+  type VisionMediaEntry,
+} from './vision-engine.js';
+import type { ResolvedEngine } from './engine.js';
+import type { BookmarkMediaObject, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
+
+const FAILURE_CIRCUIT = 12;
+const DEFAULT_MAX_ASSETS = 200;
+const DEFAULT_MAX_COST_USD = 5.00;
+
+export interface TasteManifestEntry {
+  bookmarkId?: string;
+  bookmark_id?: string;
+  tweetId?: string;
+  tweet_id?: string;
+  sourceUrl?: string;
+  source_url?: string;
+  localPath?: string;
+  local_path?: string;
+  contentType?: string;
+  content_type?: string;
+  status?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface TasteManifest {
+  entries: TasteManifestEntry[];
+  [key: string]: unknown;
+}
+
+export interface TasteSkipEntry {
+  path: string;
+  reason: string;
+  date: string;
+}
+
+export interface TasteWorklistEntry extends VisionMediaEntry {
+  assetKey: string;
+  asset_key: string;
+  bookmarkId: string;
+  bookmark_id: string;
+  tweetId: string;
+  tweet_id: string;
+  sourceUrl: string;
+  source_url: string;
+  localPath: string;
+  local_path: string;
+  mediaKind: MediaKind;
+  media_kind: MediaKind;
+  coverOf?: string;
+  cover_of?: string;
+  pendingMp4?: boolean;
+  pending_mp4?: boolean;
+  caption: string;
+  quoted: boolean;
+  /** True for the fallback preview, so the next successful mp4 download wins. */
+  pendingMp4Reason?: string;
+}
+
+export interface ExistingTasteRow {
+  asset_key?: string;
+  assetKey?: string;
+  vocabulary_sha256?: string | null;
+  vocabularyHash?: string | null;
+  vocabularySha256?: string | null;
+  lineage?: string | null;
+  local_path?: string | null;
+  localPath?: string | null;
+  pending_mp4?: number | boolean | null;
+  pendingMp4?: number | boolean | null;
+  [key: string]: unknown;
+}
+
+export interface BuildWorklistOptions {
+  vocabularyHash?: string | null;
+  retagStale?: boolean;
+  retagLegacy?: boolean;
+  assets?: string[];
+  skipList?: TasteSkipEntry[];
+  skipEntries?: TasteSkipEntry[];
+  existingRows?: Iterable<ExistingTasteRow> | Map<string, ExistingTasteRow>;
+  tasteRows?: Iterable<ExistingTasteRow> | Map<string, ExistingTasteRow>;
+  rows?: Iterable<ExistingTasteRow> | Map<string, ExistingTasteRow>;
+}
+
+export interface WorklistCounts {
+  stills: number;
+  videos: number;
+  pendingMp4: number;
+  quoted: number;
+  skippedProfile: number;
+}
+
+export interface WorklistResult {
+  worklist: TasteWorklistEntry[];
+  stale: number;
+  skipped: number;
+  profileSkipped: number;
+  counts: WorklistCounts;
+  /** Every key present in the manifest, including assets filtered by status. */
+  knownAssetKeys: string[];
+  /** Make the result convenient to consume as an iterable in small scripts. */
+  [Symbol.iterator](): IterableIterator<TasteWorklistEntry>;
+}
+
+interface BuildWorklistInput extends BuildWorklistOptions {
+  bookmarks: BookmarkRecord[];
+  manifest: TasteManifest | TasteManifestEntry[];
+}
+
+interface NormalizedMediaSource {
+  tweetId: string;
+  tweetUrl: string;
+  text: string;
+  mediaObjects: BookmarkMediaObject[];
+  quoted: boolean;
+}
+
+interface CandidateManifest {
+  entry: TasteManifestEntry;
+  assetKey: string;
+}
+
+interface StorePort {
+  upsertRows?: (rows: TasteRowInput[], options?: Record<string, unknown>) => Promise<unknown> | unknown;
+  appendAttempt?: (assetKey: string, hashes: Record<string, string | null>) => Promise<void> | void;
+  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null) => Promise<void> | void;
+  reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
+  allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
+  rows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
+  staleAssets?: (vocabularyHash: string) => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
+  untaggedAssets?: (candidates: unknown[], vocabularyHash: string) => Promise<unknown[]> | unknown[];
+  flush?: () => Promise<void> | void;
+}
+
+type EngineRunner = (
+  entry: TasteWorklistEntry,
+  options: Record<string, unknown>,
+) => Promise<unknown> | unknown;
+
+interface EngineObject {
+  run?: EngineRunner;
+  invoke?: EngineRunner;
+  classify?: EngineRunner;
+  tag?: EngineRunner;
+}
+
+type FramesRunner = (
+  assetKey: string,
+  mp4Path: string,
+  outputDir: string,
+  options?: FrameExtractionOptions,
+) => Promise<FrameExtractionResult> | FrameExtractionResult;
+
+export interface TasteClassifyOptions extends BuildWorklistOptions {
+  limit?: number;
+  retryUnknown?: boolean;
+  dbPath?: string;
+  bookmarks?: BookmarkRecord[];
+  manifest?: TasteManifest | TasteManifestEntry[];
+  bookmarksPath?: string;
+  bookmarkPath?: string;
+  manifestPath?: string;
+  contract?: LoadedTasteContract | TasteContractLike;
+  contractPath?: string;
+  model?: string;
+  effort?: string;
+  engine?: VisionEngineName | string | ResolvedEngine | EngineRunner | EngineObject;
+  frames?: FramesRunner | { extractFrames?: FramesRunner; extract?: FramesRunner; run?: FramesRunner };
+  frameOptions?: FrameExtractionOptions;
+  store?: StorePort;
+  clock?: () => number;
+  maxAssets?: number;
+  maxCostUsd?: number;
+  dryRun?: boolean;
+  /** Override the committed list in tests or an embedding CLI. */
+  skipListPath?: string;
+  /** An alternate output directory for extracted frame files. */
+  framesDir?: string;
+}
+
+export interface TasteContractLike {
+  prompt?: string;
+  contract?: { hashes?: { vocabulary_sha256?: string; prompt_sha256?: string } };
+  hashes?: { vocabulary_sha256?: string; prompt_sha256?: string };
+  schemaFor?: (mediaKind: MediaKind) => JsonObject;
+  validateRecord?: (record: unknown, mediaKind: MediaKind) => JsonObject;
+}
+
+export interface TasteClassifySummary {
+  tagged: number;
+  failed: number;
+  skipped: number;
+  stale: number;
+  unknown: number;
+  stopReason: 'complete' | 'circuit' | 'max_assets' | 'max_cost';
+  costUsd: number;
+  skipProposals: TasteSkipEntry[];
+  exitCode: 0 | 1;
+  failureStreak: number;
+  stopDetail?: string;
+  lastError?: string;
+  worklistCounts: WorklistCounts;
+  dryRun?: boolean;
+}
+
+function valueString(value: unknown): string | undefined {
+  if (typeof value === 'string' && value) return value;
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  return undefined;
+}
+
+function entryField(entry: TasteManifestEntry, snake: string, camel: string): unknown {
+  return entry[camel] ?? entry[snake];
+}
+
+function sourceUrlOf(media: BookmarkMediaObject): string | undefined {
+  return valueString(media.previewUrl) ?? valueString(media.url) ?? valueString(media.mediaUrl);
+}
+
+function variantUrlOf(variant: unknown): string | undefined {
+  if (!variant || typeof variant !== 'object' || Array.isArray(variant)) return undefined;
+  const candidate = variant as Record<string, unknown>;
+  return valueString(candidate.url);
+}
+
+function variantContentTypeOf(variant: unknown): string | undefined {
+  if (!variant || typeof variant !== 'object' || Array.isArray(variant)) return undefined;
+  return valueString((variant as Record<string, unknown>).contentType)
+    ?? valueString((variant as Record<string, unknown>).content_type);
+}
+
+function variantBitrateOf(variant: unknown): number {
+  if (!variant || typeof variant !== 'object' || Array.isArray(variant)) return 0;
+  const value = Number((variant as Record<string, unknown>).bitrate ?? 0);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function mp4Variants(media: BookmarkMediaObject): unknown[] {
+  const values = media.videoVariants ?? media.variants ?? [];
+  return [...values]
+    .filter((variant) => {
+      const url = variantUrlOf(variant);
+      const contentType = variantContentTypeOf(variant);
+      return Boolean(url) && (!contentType || contentType === 'video/mp4');
+    })
+    .sort((a, b) => variantBitrateOf(b) - variantBitrateOf(a));
+}
+
+function mediaKindOf(media: BookmarkMediaObject): 'still' | 'video' {
+  return media.type === 'video' || media.type === 'animated_gif' ? 'video' : 'still';
+}
+
+function manifestEntriesOf(manifest: TasteManifest | TasteManifestEntry[]): TasteManifestEntry[] {
+  return Array.isArray(manifest) ? manifest : (Array.isArray(manifest.entries) ? manifest.entries : []);
+}
+
+function mediaKey(tweetId: string, sourceUrl: string): string {
+  return `${tweetId}::${sourceUrl}`;
+}
+
+function assetKeyForPath(localPath: string): string {
+  const base = path.basename(localPath);
+  const ext = path.extname(base);
+  return ext ? base.slice(0, -ext.length) : base;
+}
+
+function normalizedManifest(manifest: TasteManifest | TasteManifestEntry[]): {
+  bySource: Map<string, CandidateManifest>;
+  known: Set<string>;
+  profile: Set<string>;
+} {
+  const bySource = new Map<string, CandidateManifest>();
+  const known = new Set<string>();
+  const profile = new Set<string>();
+  for (const raw of manifestEntriesOf(manifest)) {
+    const tweetId = valueString(entryField(raw, 'tweet_id', 'tweetId'));
+    const sourceUrl = valueString(entryField(raw, 'source_url', 'sourceUrl'));
+    const localPath = valueString(entryField(raw, 'local_path', 'localPath'));
+    if (!tweetId || !sourceUrl) continue;
+    const isProfile = sourceUrl.includes('profile_images');
+    if (isProfile) profile.add(mediaKey(tweetId, sourceUrl));
+    if (localPath) {
+      const key = assetKeyForPath(localPath);
+      known.add(key);
+      bySource.set(mediaKey(tweetId, sourceUrl), { entry: raw, assetKey: key });
+    }
+  }
+  return { bySource, known, profile };
+}
+
+function rowKey(row: ExistingTasteRow): string | undefined {
+  return valueString(row.asset_key) ?? valueString(row.assetKey);
+}
+
+function rowHash(row: ExistingTasteRow): string | null | undefined {
+  return row.vocabulary_sha256 ?? row.vocabularyHash ?? row.vocabularySha256;
+}
+
+function rowLineage(row: ExistingTasteRow): string | undefined {
+  return valueString(row.lineage);
+}
+
+function rowsMap(rows?: Iterable<ExistingTasteRow> | Map<string, ExistingTasteRow>): Map<string, ExistingTasteRow> {
+  if (!rows) return new Map();
+  if (rows instanceof Map) return new Map(rows);
+  const result = new Map<string, ExistingTasteRow>();
+  for (const row of rows) {
+    const key = rowKey(row);
+    if (key) result.set(key, row);
+  }
+  return result;
+}
+
+function skipMap(entries: TasteSkipEntry[]): Map<string, TasteSkipEntry> {
+  const result = new Map<string, TasteSkipEntry>();
+  for (const entry of entries) {
+    if (entry && typeof entry.path === 'string' && entry.path) result.set(entry.path, entry);
+  }
+  return result;
+}
+
+function sourceFor(bookmark: BookmarkRecord, quoted: QuotedTweetSnapshot | undefined): NormalizedMediaSource {
+  if (quoted) {
+    return {
+      tweetId: quoted.id,
+      tweetUrl: quoted.url,
+      text: quoted.text,
+      mediaObjects: quoted.mediaObjects?.length ? quoted.mediaObjects : (quoted.media ?? []).map((url) => ({ type: 'photo', url })),
+      quoted: true,
+    };
+  }
+  return {
+    tweetId: bookmark.tweetId,
+    tweetUrl: bookmark.url,
+    text: bookmark.text,
+    mediaObjects: bookmark.mediaObjects?.length ? bookmark.mediaObjects : (bookmark.media ?? []).map((url) => ({ type: 'photo', url })),
+    quoted: false,
+  };
+}
+
+function isDownloaded(candidate: CandidateManifest | undefined): candidate is CandidateManifest {
+  if (!candidate) return false;
+  const status = valueString(entryField(candidate.entry, 'status', 'status'));
+  const localPath = valueString(entryField(candidate.entry, 'local_path', 'localPath'));
+  return status === 'downloaded' && Boolean(localPath);
+}
+
+function candidateFromManifest(
+  candidate: CandidateManifest,
+  base: Omit<TasteWorklistEntry, 'assetKey' | 'asset_key' | 'localPath' | 'local_path' | 'sourceUrl' | 'source_url' | 'mediaKind' | 'media_kind'>,
+  mediaKind: MediaKind,
+  coverOf?: string,
+  pendingMp4 = false,
+): TasteWorklistEntry {
+  const localPath = valueString(entryField(candidate.entry, 'local_path', 'localPath'))!;
+  const sourceUrl = valueString(entryField(candidate.entry, 'source_url', 'sourceUrl'))!;
+  const assetKey = candidate.assetKey;
+  const entry: TasteWorklistEntry = {
+    ...base,
+    assetKey,
+    asset_key: assetKey,
+    localPath,
+    local_path: localPath,
+    sourceUrl,
+    source_url: sourceUrl,
+    mediaKind,
+    media_kind: mediaKind,
+    imagePath: mediaKind === 'still' ? localPath : undefined,
+    image_path: mediaKind === 'still' ? localPath : undefined,
+    ...(coverOf ? { coverOf, cover_of: coverOf } : {}),
+    ...(pendingMp4 ? { pendingMp4: true, pending_mp4: true, pendingMp4Reason: 'mp4 not downloaded' } : {}),
+  };
+  return entry;
+}
+
+/**
+ * Build the deterministic worklist from bookmarks and the media manifest.
+ *
+ * The function is synchronous and pure with respect to its arguments.  The
+ * object form is useful to callers that already loaded the two files; the
+ * positional form keeps small scripts and tests concise.
+ */
+export function buildWorklist(input: BuildWorklistInput): WorklistResult;
+export function buildWorklist(
+  bookmarks: BookmarkRecord[],
+  manifest: TasteManifest | TasteManifestEntry[],
+  options?: BuildWorklistOptions,
+): WorklistResult;
+export function buildWorklist(
+  inputOrBookmarks: BuildWorklistInput | BookmarkRecord[],
+  manifestArg?: TasteManifest | TasteManifestEntry[],
+  optionsArg: BuildWorklistOptions = {},
+): WorklistResult {
+  const input: BuildWorklistInput = Array.isArray(inputOrBookmarks)
+    ? { bookmarks: inputOrBookmarks, manifest: manifestArg ?? [], ...optionsArg }
+    : inputOrBookmarks;
+  const options = input;
+  const { bySource, known, profile } = normalizedManifest(input.manifest);
+  const requestedAssets = options.assets;
+  const requested = requestedAssets ? new Set(requestedAssets) : undefined;
+  if (requested) {
+    for (const key of requested) {
+      if (!known.has(key)) throw new Error(`Unknown taste asset key ${key}: not in media manifest.`);
+    }
+  }
+
+  const existing = rowsMap(options.existingRows ?? options.tasteRows ?? options.rows);
+  const skips = skipMap(options.skipList ?? options.skipEntries ?? []);
+  const worklist: TasteWorklistEntry[] = [];
+  const seenAssets = new Set<string>();
+  let stale = 0;
+  let skipped = 0;
+  // Profile images are not represented as mediaObjects on the bookmark. Count
+  // them from the manifest itself so a dry run explains the full exclusion,
+  // even when a bookmark is otherwise media-free.
+  let profileSkipped = profile.size;
+  const counts: WorklistCounts = { stills: 0, videos: 0, pendingMp4: 0, quoted: 0, skippedProfile: profile.size };
+
+  const maybeAdd = (
+    source: NormalizedMediaSource,
+    bookmarkId: string,
+    media: BookmarkMediaObject,
+  ): void => {
+    const kind = mediaKindOf(media);
+    const previewUrl = sourceUrlOf(media);
+    if (!previewUrl) return;
+    const preview = bySource.get(mediaKey(source.tweetId, previewUrl));
+    if (preview && profile.has(mediaKey(source.tweetId, previewUrl))) {
+      return;
+    }
+
+    const base = {
+      bookmarkId,
+      bookmark_id: bookmarkId,
+      tweetId: source.tweetId,
+      tweet_id: source.tweetId,
+      caption: source.text ?? '',
+      quoted: source.quoted,
+    };
+
+    let candidate: TasteWorklistEntry | undefined;
+    if (kind === 'video') {
+      const variants = mp4Variants(media);
+      const selected = variants[0];
+      const mp4Url = variantUrlOf(selected);
+      const mp4 = mp4Url ? bySource.get(mediaKey(source.tweetId, mp4Url)) : undefined;
+      const previewDownloaded = isDownloaded(preview);
+      if (isDownloaded(mp4)) {
+        const cover = previewDownloaded ? preview!.assetKey : undefined;
+        candidate = candidateFromManifest(mp4, base, 'video', cover);
+        const mp4Path = valueString(entryField(mp4.entry, 'local_path', 'localPath'))!;
+        candidate.localPath = mp4Path;
+        candidate.local_path = mp4Path;
+        candidate.posterPath = previewDownloaded
+          ? valueString(entryField(preview!.entry, 'local_path', 'localPath'))
+          : undefined;
+        candidate.poster_path = candidate.posterPath;
+      } else if (previewDownloaded) {
+        candidate = candidateFromManifest(preview!, base, 'still', undefined, true);
+      }
+    } else if (isDownloaded(preview)) {
+      candidate = candidateFromManifest(preview, base, 'still');
+    }
+    if (!candidate) return;
+
+    if (requested && !requested.has(candidate.assetKey)) return;
+    const skip = skips.get(candidate.localPath) ?? skips.get(candidate.assetKey);
+    if (skip) {
+      skipped += 1;
+      return;
+    }
+
+    const prior = existing.get(candidate.assetKey);
+    if (prior) {
+      const lineage = rowLineage(prior);
+      const hash = rowHash(prior);
+      const isLegacy = lineage === 'legacy';
+      const isStale = !isLegacy && options.vocabularyHash != null && hash !== options.vocabularyHash;
+      if (isStale) stale += 1;
+      if (!options.retagLegacy && isLegacy) return;
+      if (!options.retagStale && isStale) return;
+      if (!isStale && !isLegacy) return;
+    }
+
+    if (seenAssets.has(candidate.assetKey)) return;
+    seenAssets.add(candidate.assetKey);
+    worklist.push(candidate);
+    if (candidate.mediaKind === 'video') counts.videos += 1;
+    else counts.stills += 1;
+    if (candidate.pendingMp4) counts.pendingMp4 += 1;
+    if (candidate.quoted) counts.quoted += 1;
+  };
+
+  for (const bookmark of input.bookmarks) {
+    const main = sourceFor(bookmark, undefined);
+    for (const media of main.mediaObjects) maybeAdd(main, bookmark.id, media);
+    if (bookmark.quotedTweet) {
+      const quoted = sourceFor(bookmark, bookmark.quotedTweet);
+      for (const media of quoted.mediaObjects) maybeAdd(quoted, bookmark.id, media);
+    }
+  }
+
+  const iterableResult: WorklistResult = {
+    worklist,
+    stale,
+    skipped,
+    profileSkipped,
+    counts,
+    knownAssetKeys: [...known].sort(),
+    [Symbol.iterator](): IterableIterator<TasteWorklistEntry> {
+      return worklist[Symbol.iterator]();
+    },
+  };
+  return iterableResult;
+}
+
+function contractHashes(contract: TasteContractLike | undefined): { vocabulary: string | null; prompt: string | null } {
+  const hashes = contract?.contract?.hashes ?? contract?.hashes;
+  return {
+    vocabulary: valueString(hashes?.vocabulary_sha256) ?? null,
+    prompt: valueString(hashes?.prompt_sha256) ?? null,
+  };
+}
+
+async function loadRowsFromDatabase(dbPath: string): Promise<ExistingTasteRow[]> {
+  const db = await openDb(dbPath);
+  try {
+    ensureTasteSchema(db);
+    const rows = db.exec(
+      `SELECT asset_key, vocabulary_sha256, lineage, local_path, pending_mp4
+       FROM bookmark_media_taste ORDER BY asset_key`,
+    );
+    return (rows[0]?.values ?? []).map((row) => ({
+      asset_key: String(row[0]),
+      vocabulary_sha256: row[1] == null ? null : String(row[1]),
+      lineage: row[2] == null ? null : String(row[2]),
+      local_path: row[3] == null ? null : String(row[3]),
+      pending_mp4: row[4] == null ? null : Number(row[4]),
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+async function loadContract(options: TasteClassifyOptions): Promise<LoadedTasteContract | TasteContractLike | undefined> {
+  if (options.contract) return options.contract;
+  const contractPath = options.contractPath;
+  if (contractPath) return loadTasteContract(contractPath);
+  return undefined;
+}
+
+interface NormalizedEngineResult {
+  ok: boolean;
+  record?: JsonObject;
+  costUsd: number;
+  failure?: VisionFailureClass | string;
+  error?: string;
+  engine?: string;
+}
+
+function normalizeEngineResult(value: unknown): NormalizedEngineResult {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const object = value as Record<string, unknown>;
+    const costRaw = object.costUsd ?? object.totalCostUsd ?? object.cost_usd ?? 0;
+    const cost = Number(costRaw);
+    const costUsd = Number.isFinite(cost) && cost >= 0 ? cost : 0;
+    if ((object.ok === true || object.status === 'success') && object.record && typeof object.record === 'object' && !Array.isArray(object.record)) {
+      return { ok: true, record: object.record as JsonObject, costUsd, engine: valueString(object.engine) };
+    }
+    if (object.ok === false || object.status === 'failed' || object.failure || object.failureClass) {
+      return {
+        ok: false,
+        costUsd,
+        failure: valueString(object.failure) ?? valueString(object.failureClass) ?? 'spawn',
+        error: valueString(object.error) ?? 'vision call failed',
+        engine: valueString(object.engine),
+      };
+    }
+    // An injected engine may return the bare record for convenience.
+    if ('surface_type' in object || 'relevance' in object) {
+      return { ok: true, record: object as JsonObject, costUsd };
+    }
+  }
+  return { ok: false, costUsd: 0, failure: 'invalid', error: 'vision engine returned no record' };
+}
+
+function engineRunnerOf(engine: TasteClassifyOptions['engine']): EngineRunner {
+  if (typeof engine === 'function') return engine;
+  if (engine && typeof engine === 'object') {
+    const object = engine as EngineObject;
+    const runner = object.run ?? object.invoke ?? object.classify ?? object.tag;
+    if (runner) return runner.bind(engine);
+  }
+  return async (entry, runOptions) => defaultRunVisionCall(entry, {
+    ...runOptions,
+    ...(engine ? { engine: engine as VisionEngineName } : {}),
+  });
+}
+
+function framesRunnerOf(frames: TasteClassifyOptions['frames']): FramesRunner {
+  if (typeof frames === 'function') return frames;
+  if (frames?.extractFrames) return frames.extractFrames.bind(frames);
+  if (frames?.extract) return frames.extract.bind(frames);
+  if (frames?.run) return frames.run.bind(frames);
+  return defaultExtractFrames;
+}
+
+function isValidationCapable(contract: TasteContractLike | undefined): contract is TasteContractLike & {
+  validateRecord: (record: unknown, mediaKind: MediaKind) => JsonObject;
+} {
+  return typeof contract?.validateRecord === 'function';
+}
+
+function finiteLimit(value: number | undefined, fallback: number): number {
+  if (value == null) return fallback;
+  if (!Number.isFinite(value) || value < 0) throw new Error('Taste classify ceilings must be finite and non-negative.');
+  return value;
+}
+
+async function readSkipList(filePath: string): Promise<TasteSkipEntry[]> {
+  try {
+    const parsed = await readJson<unknown>(filePath);
+    if (!Array.isArray(parsed)) throw new Error('taste-skip.json must be an array.');
+    return parsed.filter((entry): entry is TasteSkipEntry => (
+      Boolean(entry) && typeof entry === 'object' && !Array.isArray(entry)
+      && typeof (entry as Record<string, unknown>).path === 'string'
+    ));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+async function resolveInput(options: TasteClassifyOptions): Promise<{ bookmarks: BookmarkRecord[]; manifest: TasteManifest | TasteManifestEntry[] }> {
+  const bookmarks = options.bookmarks ?? await readJsonLines<BookmarkRecord>(options.bookmarksPath ?? options.bookmarkPath ?? twitterBookmarksCachePath());
+  const manifest = options.manifest ?? await readJson<TasteManifest>(options.manifestPath ?? bookmarkMediaManifestPath());
+  return { bookmarks, manifest };
+}
+
+function summaryCounts(worklist: WorklistResult): WorklistCounts {
+  return { ...worklist.counts };
+}
+
+/** Run the sequential, durable arrival-time tagging loop. */
+export async function runTasteClassify(options: TasteClassifyOptions = {}): Promise<TasteClassifySummary> {
+  const input = await resolveInput(options);
+  const contract = await loadContract(options);
+  const hashes = contractHashes(contract);
+  const vocabularyHash = options.vocabularyHash ?? hashes.vocabulary;
+  const promptHash = hashes.prompt;
+  const skipPath = options.skipListPath ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'taste-skip.json');
+  const skipList = options.skipList ?? await readSkipList(skipPath);
+  const store: StorePort = options.store ?? {
+    upsertRows: defaultUpsertRows,
+    appendAttempt: defaultAppendAttempt,
+    appendResult: defaultAppendResult,
+    reconcileAttempts: defaultReconcileAttempts,
+    flush: flushTasteStore,
+  } satisfies StorePort;
+  if (options.clock && !options.store) configureTasteStore({ clock: options.clock });
+
+  let existingRows: ExistingTasteRow[] = [];
+  if (store.allRows) existingRows = await store.allRows();
+  else if (store.rows) existingRows = await store.rows();
+  else if (options.store && store.staleAssets && vocabularyHash != null) {
+    existingRows = await store.staleAssets(vocabularyHash);
+  }
+  else if (options.dbPath || (!options.store && !options.bookmarks && !options.manifest
+    && !options.bookmarksPath && !options.bookmarkPath && !options.manifestPath)) {
+    // An injected store owns its own fixture state.  Do not accidentally open
+    // the operator's live database merely because a test double omitted an
+    // optional rows reader.
+    existingRows = await loadRowsFromDatabase(options.dbPath ?? twitterBookmarksIndexPath());
+  }
+  const reconciliation = store.reconcileAttempts
+    ? await store.reconcileAttempts()
+    : { outcomeUnknown: [], failureCounts: new Map<string, number>() };
+  const reconciliationRecord = reconciliation as AttemptsReconciliation & {
+    outcome_unknown?: string[];
+    failure_counts?: Map<string, number>;
+  };
+  const unknownKeys = new Set(reconciliationRecord.outcomeUnknown ?? reconciliationRecord.outcome_unknown ?? []);
+
+  const built = buildWorklist({
+    ...input,
+    vocabularyHash,
+    retagStale: options.retagStale,
+    retagLegacy: options.retagLegacy,
+    assets: options.assets,
+    skipList,
+    existingRows,
+  });
+  let candidates = built.worklist.filter((entry) => options.retryUnknown || !unknownKeys.has(entry.assetKey));
+  // A small embedding may expose only U6's candidate-filtering method rather
+  // than a complete row reader. Honour that seam without opening a database
+  // owned by the caller.
+  if (options.store && !store.allRows && !store.rows && store.untaggedAssets) {
+    const filtered = await store.untaggedAssets(candidates, vocabularyHash ?? '');
+    const keys = new Set((Array.isArray(filtered) ? filtered : []).flatMap((item) => {
+      if (typeof item === 'string') return [item];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      const object = item as Record<string, unknown>;
+      const key = valueString(object.asset_key ?? object.assetKey ?? object.key);
+      return key ? [key] : [];
+    }));
+    candidates = candidates.filter((entry) => keys.has(entry.assetKey));
+  }
+  const unknown = unknownKeys.size;
+  const maxAssets = finiteLimit(options.maxAssets, DEFAULT_MAX_ASSETS);
+  const maxCostUsd = finiteLimit(options.maxCostUsd, DEFAULT_MAX_COST_USD);
+  if (options.limit != null) candidates = candidates.slice(0, finiteLimit(options.limit, 0));
+
+  const summary: TasteClassifySummary = {
+    tagged: 0,
+    failed: 0,
+    skipped: built.skipped,
+    stale: built.stale,
+    unknown,
+    stopReason: 'complete',
+    costUsd: 0,
+    skipProposals: [],
+    exitCode: 0,
+    failureStreak: 0,
+    worklistCounts: summaryCounts(built),
+    ...(options.dryRun ? { dryRun: true } : {}),
+  };
+  if (options.dryRun) return summary;
+
+  const runEngine = engineRunnerOf(options.engine);
+  const runFrames = framesRunnerOf(options.frames);
+  const attemptedFailures = new Map<string, { path: string; reason: string }>();
+  let streak = 0;
+  let processed = 0;
+  let stopped = false;
+
+  for (const entry of candidates) {
+    if (processed >= maxAssets) {
+      summary.stopReason = 'max_assets';
+      stopped = true;
+      break;
+    }
+    if (summary.costUsd >= maxCostUsd) {
+      summary.stopReason = 'max_cost';
+      stopped = true;
+      break;
+    }
+    processed += 1;
+    const fail = async (failureClass: string, detail: string, costUsd = 0): Promise<void> => {
+      summary.failed += 1;
+      summary.costUsd += costUsd;
+      streak += 1;
+      summary.failureStreak = streak;
+      attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
+      await Promise.resolve(store.appendResult?.(entry.assetKey, `failed:${failureClass}`, costUsd));
+    };
+    await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
+      ...(vocabularyHash != null ? { vocabulary_sha256: vocabularyHash } : {}),
+      ...(promptHash != null ? { prompt_sha256: promptHash } : {}),
+    }));
+
+    let engineEntry: TasteWorklistEntry = { ...entry };
+    try {
+      if (entry.mediaKind === 'video') {
+        const frames = await runFrames(entry.assetKey, entry.localPath, options.framesDir ?? bookmarkFramesDir(), options.frameOptions);
+        const frameObject = frames as FrameExtractionResult & { poster?: string; montage?: string };
+        const posterPath = frameObject?.posterPath ?? frameObject?.poster;
+        const montagePath = frameObject?.montagePath ?? frameObject?.montage;
+        const frameOk = Boolean(frameObject) && (frameObject.status === 'ok' || (!frameObject.status && posterPath && montagePath));
+        if (!frameOk) {
+          await fail('frames', frameObject?.error ?? 'frame extraction failed');
+          if (streak >= FAILURE_CIRCUIT) {
+            summary.stopReason = 'circuit';
+            summary.exitCode = 1;
+            summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
+            summary.lastError = frameObject?.error ?? 'frame extraction failed';
+            stopped = true;
+            break;
+          }
+          continue;
+        }
+        engineEntry = {
+          ...engineEntry,
+          posterPath,
+          poster_path: posterPath,
+          montagePath,
+          montage_path: montagePath,
+          imagePath: posterPath,
+          image_path: posterPath,
+        };
+      }
+      const result = normalizeEngineResult(await runEngine(engineEntry, {
+        contract,
+        model: options.model,
+        effort: options.effort,
+        engine: typeof options.engine === 'string' ? options.engine : undefined,
+      }));
+      summary.costUsd += result.costUsd;
+      if (!result.ok || !result.record) {
+        await fail(result.failure ?? 'spawn', result.error ?? 'vision call failed');
+      } else {
+        let record = result.record;
+        if (isValidationCapable(contract)) {
+          try {
+            record = contract.validateRecord(record, entry.mediaKind);
+          } catch (error) {
+            await fail('invalid', (error as Error).message, 0);
+            if (streak >= FAILURE_CIRCUIT) {
+              summary.stopReason = 'circuit';
+              summary.exitCode = 1;
+              summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
+              summary.lastError = (error as Error).message;
+              stopped = true;
+              break;
+            }
+            continue;
+          }
+        }
+        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', result.costUsd));
+        const row: TasteRowInput = {
+          asset_key: entry.assetKey,
+          bookmark_id: entry.bookmarkId,
+          tweet_id: entry.tweetId,
+          source_url: entry.sourceUrl,
+          local_path: entry.localPath,
+          media_kind: entry.mediaKind,
+          cover_of: entry.coverOf ?? null,
+          pending_mp4: entry.pendingMp4 ? 1 : null,
+          record_json: JSON.stringify(record),
+          vocabulary_sha256: vocabularyHash,
+          prompt_sha256: promptHash,
+          lineage: 'arrival',
+          engine: result.engine ?? (typeof options.engine === 'string' ? options.engine : 'claude'),
+          model: options.model ?? null,
+          cost_usd: result.costUsd,
+          tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
+        };
+        try {
+          await Promise.resolve(store.upsertRows?.([row], options as unknown as Record<string, unknown>));
+        } catch (error) {
+          // The paid call is already recorded as succeeded.  Keep the failure
+          // visible so the untagged row is retried next run, but don't append a
+          // second result line that would hide the successful provider outcome.
+          await fail('spawn', `taste row save failed: ${(error as Error).message}`);
+          if (streak >= FAILURE_CIRCUIT) {
+            summary.stopReason = 'circuit';
+            summary.exitCode = 1;
+            summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
+            summary.lastError = (error as Error).message;
+            stopped = true;
+            break;
+          }
+          continue;
+        }
+        summary.tagged += 1;
+        streak = 0;
+        summary.failureStreak = 0;
+      }
+    } catch (error) {
+      await fail('spawn', error instanceof Error ? error.message : String(error));
+    }
+
+    if (streak >= FAILURE_CIRCUIT) {
+      summary.stopReason = 'circuit';
+      summary.exitCode = 1;
+      summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
+      summary.lastError = attemptedFailures.get(entry.assetKey)?.reason;
+      stopped = true;
+      break;
+    }
+    if (summary.costUsd >= maxCostUsd && processed < candidates.length) {
+      summary.stopReason = 'max_cost';
+      stopped = true;
+      break;
+    }
+  }
+
+  if (!stopped && processed >= maxAssets && processed < candidates.length) {
+    summary.stopReason = 'max_assets';
+  }
+  if (!stopped && summary.costUsd >= maxCostUsd && processed < candidates.length) {
+    summary.stopReason = 'max_cost';
+  }
+  if (store.flush) await Promise.resolve(store.flush());
+  else if (!options.store) flushTasteStore();
+
+  const after = store.reconcileAttempts ? await store.reconcileAttempts() : reconciliation;
+  const afterRecord = after as AttemptsReconciliation & {
+    outcome_unknown?: string[];
+    failure_counts?: Map<string, number>;
+  };
+  const priorRecord = reconciliation as AttemptsReconciliation & { failure_counts?: Map<string, number> };
+  const failureCounts = afterRecord.failureCounts ?? afterRecord.failure_counts
+    ?? priorRecord.failureCounts ?? priorRecord.failure_counts ?? new Map<string, number>();
+  for (const [assetKey, detail] of attemptedFailures) {
+    if ((failureCounts.get(assetKey) ?? 0) >= 3) {
+      summary.skipProposals.push({
+        path: detail.path,
+        reason: detail.reason,
+        date: new Date((options.clock ?? (() => Date.now()))()).toISOString().slice(0, 10),
+      });
+    }
+  }
+  return summary;
+}
+
+export { FAILURE_CIRCUIT, DEFAULT_MAX_ASSETS, DEFAULT_MAX_COST_USD };

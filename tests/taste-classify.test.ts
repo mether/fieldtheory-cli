@@ -1,0 +1,291 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildWorklist,
+  runTasteClassify,
+  type TasteClassifyOptions,
+  type TasteManifestEntry,
+  type TasteSkipEntry,
+} from '../src/taste-classify.js';
+
+function bookmark(id: string, mediaObjects: unknown[], quoted?: unknown): Record<string, unknown> {
+  return {
+    id,
+    tweetId: `tweet-${id}`,
+    url: `https://x.test/${id}`,
+    text: `bookmark ${id}`,
+    syncedAt: '2026-01-01T00:00:00Z',
+    mediaObjects,
+    ...(quoted ? { quotedTweet: quoted } : {}),
+  };
+}
+
+function quoted(id: string, mediaObjects: unknown[]): Record<string, unknown> {
+  return { id, url: `https://x.test/${id}`, text: `quoted ${id}`, mediaObjects };
+}
+
+function manifest(
+  tweetId: string,
+  sourceUrl: string,
+  localPath: string,
+  status: string = 'downloaded',
+  bookmarkId = 'b1',
+): TasteManifestEntry {
+  return { tweetId, sourceUrl, localPath, status, bookmarkId };
+}
+
+function photo(url: string): Record<string, unknown> { return { type: 'photo', url }; }
+function video(url: string, variants: unknown[]): Record<string, unknown> {
+  return { type: 'video', url, videoVariants: variants };
+}
+function variant(url: string, bitrate = 100): Record<string, unknown> {
+  return { url, bitrate, contentType: 'video/mp4' };
+}
+
+function baseRecord(): Record<string, unknown> {
+  return { surface_type: 'other', relevance: 'design_relevant', summary: 'tagged' };
+}
+
+class FakeStore {
+  rows: Record<string, unknown>[] = [];
+  calls = 0;
+  attempts: string[] = [];
+  failures = new Map<string, number>();
+  unknown: string[] = [];
+  costs: number[] = [];
+  async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
+  appendAttempt(key: string): void { this.attempts.push(key); }
+  appendResult(key: string, outcome: string): void {
+    if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
+  }
+  reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
+    return { outcomeUnknown: [...this.unknown], failureCounts: this.failures };
+  }
+  async upsertRows(rows: Record<string, unknown>[]): Promise<void> {
+    this.rows.push(...rows);
+  }
+  flush(): void {}
+}
+
+function optionsFor(
+  books: Record<string, unknown>[],
+  entries: TasteManifestEntry[],
+  extra: Partial<TasteClassifyOptions> = {},
+): TasteClassifyOptions {
+  return {
+    bookmarks: books as never,
+    manifest: { entries },
+    vocabularyHash: 'v1',
+    ...extra,
+  };
+}
+
+test('tweet and quoted media produce stills, one video, and its cover reference', () => {
+  const books = [bookmark('b1', [photo('p1'), photo('p2'), video('preview', [variant('mp4', 500)])], quoted('q1', [photo('qp')]))];
+  const entries = [
+    manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg'),
+    manifest('tweet-b1', 'p2', '/tmp/tweet-b1-b.jpg'),
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+    manifest('q1', 'qp', '/tmp/q1-photo.jpg'),
+  ];
+  const result = buildWorklist(books as never, entries);
+  assert.equal(result.worklist.length, 4);
+  const clip = result.worklist.find((entry) => entry.mediaKind === 'video');
+  assert.equal(clip?.coverOf, 'tweet-b1-cover');
+  assert.equal(result.worklist.filter((entry) => entry.quoted).length, 1);
+});
+
+test('video preview is pending_mp4 until the selected mp4 downloads, then becomes video', () => {
+  const books = [bookmark('b1', [video('preview', [variant('mp4', 500)])])];
+  const pending = buildWorklist(books as never, [
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4', 'skipped_too_large'),
+  ]);
+  assert.equal(pending.worklist.length, 1);
+  assert.equal(pending.worklist[0]?.mediaKind, 'still');
+  assert.equal(pending.worklist[0]?.pendingMp4, true);
+
+  const arrived = buildWorklist(books as never, [
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+  ]);
+  assert.equal(arrived.worklist.length, 1);
+  assert.equal(arrived.worklist[0]?.mediaKind, 'video');
+  assert.equal(arrived.worklist[0]?.coverOf, 'tweet-b1-cover');
+});
+
+test('the same mp4 URL under two tweets has two asset identities', () => {
+  const books = [bookmark('b1', [video('p1', [variant('shared', 100)])]), bookmark('b2', [video('p2', [variant('shared', 100)])])];
+  const entries = [
+    manifest('tweet-b1', 'p1', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'shared', '/tmp/tweet-b1-a.mp4'),
+    manifest('tweet-b2', 'p2', '/tmp/tweet-b2-cover.jpg'),
+    manifest('tweet-b2', 'shared', '/tmp/tweet-b2-b.mp4'),
+  ];
+  const result = buildWorklist(books as never, entries);
+  assert.deepEqual(result.worklist.map((entry) => entry.assetKey), ['tweet-b1-a', 'tweet-b2-b']);
+});
+
+test('current rows are excluded while stale rows are counted and opt-in retagged', () => {
+  const books = [bookmark('b1', [photo('p1'), photo('p2')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/current.jpg'), manifest('tweet-b1', 'p2', '/tmp/stale.jpg')];
+  const rows = [
+    { asset_key: 'current', vocabulary_sha256: 'v1', lineage: 'arrival' },
+    { asset_key: 'stale', vocabulary_sha256: 'old', lineage: 'arrival' },
+  ];
+  const normal = buildWorklist(books as never, entries, { vocabularyHash: 'v1', existingRows: rows });
+  assert.deepEqual(normal.worklist, []);
+  assert.equal(normal.stale, 1);
+  const retag = buildWorklist(books as never, entries, { vocabularyHash: 'v1', existingRows: rows, retagStale: true });
+  assert.deepEqual(retag.worklist.map((entry) => entry.assetKey), ['stale']);
+});
+
+test('outcome_unknown assets are excluded unless retryUnknown is enabled', async () => {
+  const store = new FakeStore();
+  store.unknown = ['tweet-b1-a'];
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  let calls = 0;
+  const engine = async (): Promise<unknown> => { calls += 1; return { ok: true, record: baseRecord() }; };
+  const first = await runTasteClassify(optionsFor(books, entries, { store, engine }));
+  assert.equal(first.unknown, 1);
+  assert.equal(calls, 0);
+  store.unknown = [];
+  const second = await runTasteClassify(optionsFor(books, entries, { store, engine, retryUnknown: true }));
+  assert.equal(second.tagged, 1);
+  assert.equal(calls, 1);
+});
+
+test('max-assets ceiling stops cleanly after the configured number', async () => {
+  const books = Array.from({ length: 500 }, (_, i) => bookmark(`b${i}`, [photo(`p${i}`)]));
+  const entries = books.map((book, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
+  const store = new FakeStore();
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    maxAssets: 100,
+    engine: async () => ({ ok: true, record: baseRecord() }),
+  }));
+  assert.equal(result.tagged, 100);
+  assert.equal(result.stopReason, 'max_assets');
+  assert.equal(result.exitCode, 0);
+});
+
+test('max-cost ceiling stops cleanly when cumulative cost crosses it', async () => {
+  const books = [bookmark('b1', [photo('p1')]), bookmark('b2', [photo('p2')]), bookmark('b3', [photo('p3')])];
+  const entries = books.map((book, i) => manifest(`tweet-b${i + 1}`, `p${i + 1}`, `/tmp/tweet-b${i + 1}-a.jpg`));
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    maxCostUsd: 5,
+    engine: async () => { calls += 1; return { ok: true, record: baseRecord(), costUsd: 3 }; },
+  }));
+  assert.equal(calls, 2);
+  assert.equal(result.tagged, 2);
+  assert.equal(result.stopReason, 'max_cost');
+  assert.equal(result.exitCode, 0);
+});
+
+test('committed skip list excludes a path and reports skipped count', () => {
+  const books = [bookmark('b1', [photo('p1'), photo('p2')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/skip.jpg'), manifest('tweet-b1', 'p2', '/tmp/keep.jpg')];
+  const skip: TasteSkipEntry[] = [{ path: '/tmp/skip.jpg', reason: 'refused', date: '2026-01-01' }];
+  const result = buildWorklist(books as never, entries, { skipList: skip });
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.worklist.map((entry) => entry.localPath), ['/tmp/keep.jpg']);
+});
+
+test('twelve consecutive failures trip the circuit with a non-zero exit', async () => {
+  const books = Array.from({ length: 12 }, (_, i) => bookmark(`b${i}`, [photo(`p${i}`)]));
+  const entries = books.map((book, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    engine: async () => ({ ok: false, failure: 'limit', error: 'provider closed' }),
+  }));
+  assert.equal(result.failed, 12);
+  assert.equal(result.stopReason, 'circuit');
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.failureStreak, 12);
+});
+
+test('a success after eleven failures resets the circuit streak', async () => {
+  const books = Array.from({ length: 12 }, (_, i) => bookmark(`b${i}`, [photo(`p${i}`)]));
+  const entries = books.map((book, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    engine: async () => {
+      calls += 1;
+      return calls < 12 ? { ok: false, failure: 'limit', error: 'temporary' } : { ok: true, record: baseRecord() };
+    },
+  }));
+  assert.equal(result.failed, 11);
+  assert.equal(result.tagged, 1);
+  assert.equal(result.stopReason, 'complete');
+  assert.equal(result.failureStreak, 0);
+});
+
+test('invalid result writes no row and remains on the next worklist', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  const first = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => ({ ok: false, failure: 'invalid', error: 'pairing mismatch' }),
+  }));
+  assert.equal(first.failed, 1);
+  assert.equal(store.rows.length, 0);
+  const second = buildWorklist(books as never, entries, { existingRows: store.rows });
+  assert.equal(second.worklist.length, 1);
+});
+
+test('three failures produce a skip proposal without writing the skip file', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  store.failures.set('tweet-b1-a', 2);
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => ({ ok: false, failure: 'refused', error: 'content refusal' }),
+  }));
+  assert.equal(result.skipProposals.length, 1);
+  assert.equal(result.skipProposals[0]?.path, '/tmp/tweet-b1-a.jpg');
+});
+
+test('unchanged store performs zero engine calls', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  store.rows.push({ asset_key: 'tweet-b1-a', vocabulary_sha256: 'v1', lineage: 'arrival' });
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => { calls += 1; return { ok: true, record: baseRecord() }; },
+  }));
+  assert.equal(calls, 0);
+  assert.equal(result.tagged, 0);
+});
+
+test('dry run returns counts and never invokes the engine', async () => {
+  const books = [bookmark('b1', [photo('p1'), video('preview', [variant('mp4')])])];
+  const entries = [
+    manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg'),
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+  ];
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    dryRun: true,
+    engine: async () => { calls += 1; return { ok: true, record: baseRecord() }; },
+  }));
+  assert.equal(result.dryRun, true);
+  assert.equal(result.worklistCounts.stills, 1);
+  assert.equal(result.worklistCounts.videos, 1);
+  assert.equal(calls, 0);
+});
+
+test('explicit assets reject keys absent from the manifest', () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  assert.throws(() => buildWorklist(books as never, entries, { assets: ['missing-key'] }), /not in media manifest/);
+});
