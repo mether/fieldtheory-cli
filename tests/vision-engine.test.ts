@@ -1,0 +1,208 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadTasteContract, type JsonObject } from '../src/taste-contract.js';
+import {
+  LIMIT_MARKERS,
+  SYSTEM_PROMPT,
+  buildVisionArgv,
+  runVisionCall,
+  type VisionSpawn,
+} from '../src/vision-engine.js';
+
+const fixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema.json');
+
+function stillRecord(overrides: JsonObject = {}): JsonObject {
+  return {
+    surface_type: 'dashboard_saas',
+    subtype: 'overview',
+    palette: 'dark_neutral',
+    accent_hue: 'electric_blue',
+    type_treatment: 'refined_sans',
+    layout: 'card_based',
+    dimensionality: 'flat',
+    density: 'medium',
+    mood: 'clinical_technical',
+    motifs: ['dot_grid'],
+    notes: 'Fraud-risk analytics dashboard with metric cards and a data table.',
+    relevance: 'design_relevant',
+    elements: ['chart', 'table'],
+    summary: 'A midnight operations cockpit',
+    key_takeaway: 'Keep the alert hierarchy calm and legible.',
+    reuse_notes: 'Useful for dense operational products.',
+    other_values: {},
+    ...overrides,
+  };
+}
+
+function videoRecord(overrides: JsonObject = {}): JsonObject {
+  return {
+    ...stillRecord(),
+    media_kind: 'video',
+    motion_pacing: 'snappy',
+    motion_easing: 'smooth_eased',
+    motion_transition: 'in_place_update',
+    motion_role: 'functional_ui_feedback',
+    motion_devices: ['build_on_reveal'],
+    ...overrides,
+  };
+}
+
+class StubChild extends EventEmitter {
+  readonly stdin = { end: (_input?: string): void => undefined };
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  readonly killedWith: string[] = [];
+
+  kill(signal?: NodeJS.Signals): boolean {
+    if (signal) this.killedWith.push(signal);
+    return true;
+  }
+}
+
+function stubSpawn(
+  output: unknown,
+  options: { stderr?: string; code?: number | null; delayMs?: number } = {},
+): { spawn: VisionSpawn; child: StubChild; calls: Array<{ command: string; args: readonly string[]; cwd?: string }> } {
+  const child = new StubChild();
+  const calls: Array<{ command: string; args: readonly string[]; cwd?: string }> = [];
+  const spawn = ((command: string, args: readonly string[], spawnOptions: { cwd?: string }) => {
+    calls.push({ command, args, cwd: spawnOptions.cwd });
+    const finish = (): void => {
+      if (options.stderr) child.stderr.emit('data', options.stderr);
+      if (output !== undefined) child.stdout.emit('data', typeof output === 'string' ? output : JSON.stringify(output));
+      child.emit('close', options.code ?? 0, null);
+    };
+    if (options.delayMs) setTimeout(finish, options.delayMs);
+    else queueMicrotask(finish);
+    return child;
+  }) as VisionSpawn;
+  return { spawn, child, calls };
+}
+
+function resultEvent(record: unknown, extra: JsonObject = {}): unknown[] {
+  return [{ type: 'result', subtype: 'success', is_error: false, total_cost_usd: 0.031, structured_output: record, ...extra }];
+}
+
+test('success result event returns validated record and cost', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const fake = stubSpawn(resultEvent(stillRecord()));
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png', caption: 'A dashboard' },
+    { contract, spawnImpl: fake.spawn },
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.record.surface_type, 'dashboard_saas');
+    assert.equal(result.costUsd, 0.031);
+  }
+  assert.equal(fake.calls.length, 1);
+  assert.deepEqual(fake.child.killedWith, []);
+});
+
+test('error result with a limit marker classifies as limit', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const fake = stubSpawn(resultEvent(undefined, {
+    subtype: 'error',
+    is_error: true,
+    result: `You've hit your ${LIMIT_MARKERS[2]}`,
+    total_cost_usd: 0.002,
+  }));
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, spawnImpl: fake.spawn },
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) {
+    assert.equal(result.failure, 'limit');
+    assert.equal(result.costUsd, 0.002);
+  }
+});
+
+test('schema-valid output with a pairing mismatch is invalid and not returned', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const fake = stubSpawn(resultEvent(stillRecord({ subtype: 'hero' })));
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, spawnImpl: fake.spawn },
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.failure, 'invalid');
+  assert.equal('record' in result, false);
+});
+
+test('a child exceeding the timeout is killed and classifies as timeout', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const fake = stubSpawn(undefined, { delayMs: 100 });
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, spawnImpl: fake.spawn, timeoutMs: 10 },
+  );
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.failure, 'timeout');
+  assert.ok(fake.child.killedWith.includes('SIGTERM'));
+});
+
+test('still argv carries exactly one image path and required system/schema arguments', () => {
+  const contract = loadTasteContract(fixturePath);
+  const built = buildVisionArgv(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract },
+  );
+  assert.equal((built.argv.join('\n').match(/\/tmp\/media\/still\.png/g) ?? []).length, 1);
+  assert.equal(built.argv.includes(SYSTEM_PROMPT), true);
+  const schema = JSON.stringify(contract.schemaFor('still'));
+  assert.equal(built.argv.includes(schema), true);
+  assert.equal(built.argv.includes('--output-format'), true);
+  assert.equal(built.argv.includes('json'), true);
+  assert.equal(built.cwd, '/tmp/media');
+});
+
+test('video argv names poster and montage, and carries the video schema', () => {
+  const contract = loadTasteContract(fixturePath);
+  const built = buildVisionArgv(
+    { mediaKind: 'video', posterPath: '/tmp/media/poster.png', montagePath: '/tmp/media/montage.png' },
+    { contract, engine: 'codex' },
+  );
+  assert.equal((built.argv.join('\n').match(/\/tmp\/media\/poster\.png/g) ?? []).length, 1);
+  assert.equal((built.argv.join('\n').match(/\/tmp\/media\/montage\.png/g) ?? []).length, 1);
+  assert.equal(built.argv.includes(SYSTEM_PROMPT), false); // Codex carries it in stdin.
+  assert.equal(built.prompt.includes(SYSTEM_PROMPT), true);
+  assert.equal(built.prompt.includes(JSON.stringify(contract.schemaFor('video'))), true);
+});
+
+test('codex plain JSON output uses the same validation path', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const fake = stubSpawn(videoRecord());
+  const result = await runVisionCall(
+    { mediaKind: 'video', posterPath: '/tmp/media/poster.png', montagePath: '/tmp/media/montage.png' },
+    { contract, engine: 'codex', spawnImpl: fake.spawn },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(fake.calls[0]?.command, 'codex');
+});
+
+test('dry run returns argv without spawning', async () => {
+  const contract = loadTasteContract(fixturePath);
+  let spawned = false;
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/fake/still.png' },
+    {
+      contract,
+      dryRun: true,
+      spawnImpl: (() => {
+        spawned = true;
+        throw new Error('must not spawn');
+      }) as VisionSpawn,
+    },
+  );
+  assert.equal(spawned, false);
+  assert.equal(result.dryRun, true);
+  if (result.dryRun) assert.equal(result.argv[0], '-p');
+});
+
+test('fixture remains readable after tests', () => {
+  assert.ok(fs.existsSync(fixturePath));
+});
