@@ -680,12 +680,8 @@ export async function searchBookmarks(options: SearchOptions): Promise<SearchRes
 
   try {
     const conditions: string[] = [];
-    const params: any[] = [];
+    const params: Array<string | number> = [];
 
-    if (options.query) {
-      conditions.push(`b.rowid IN (SELECT rowid FROM bookmarks_fts WHERE bookmarks_fts MATCH ?)`);
-      params.push(sanitizeFtsQuery(options.query));
-    }
     if (options.author) {
       conditions.push(`b.author_handle = ? COLLATE NOCASE`);
       params.push(options.author);
@@ -701,23 +697,31 @@ export async function searchBookmarks(options: SearchOptions): Promise<SearchRes
 
     const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
 
-    // If we have an FTS query, use bm25 for ranking; otherwise sort by posted_at
-    const orderBy = options.query
-      ? `ORDER BY bm25(bookmarks_fts, 5.0, 1.0, 1.0, 3.0) ASC`
-      : `ORDER BY b.posted_at DESC`;
-
-    // For FTS ranking we need to join with the FTS table for bm25
     let sql: string;
     if (options.query) {
+      const query = sanitizeFtsQuery(options.query);
+      // Search both indexes, then collapse matches by bookmark rowid. Taste
+      // text gets the same weight as article_text in the prose index (3.0).
       sql = `
+        WITH matches AS (
+          SELECT rowid, bm25(bookmarks_fts, 5.0, 1.0, 1.0, 3.0) AS score
+          FROM bookmarks_fts
+          WHERE bookmarks_fts MATCH ?
+          UNION ALL
+          SELECT rowid, bm25(bookmarks_taste_fts, 3.0) AS score
+          FROM bookmarks_taste_fts
+          WHERE bookmarks_taste_fts MATCH ?
+        )
         SELECT b.id, b.url, b.text, b.author_handle, b.author_name, b.posted_at,
-               bm25(bookmarks_fts, 5.0, 1.0, 1.0, 3.0) as score
-        FROM bookmarks b
-        JOIN bookmarks_fts ON bookmarks_fts.rowid = b.rowid
+               MIN(matches.score) AS score
+        FROM matches
+        JOIN bookmarks b ON b.rowid = matches.rowid
         ${where}
-        ${orderBy}
+        GROUP BY b.rowid
+        ORDER BY score ASC
         LIMIT ?
       `;
+      params.unshift(query, query);
     } else {
       sql = `
         SELECT b.id, b.url, b.text, b.author_handle, b.author_name, b.posted_at,

@@ -53,10 +53,10 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft sync --skip-profile-images` | Sync bookmarks and post media but skip author profile images |
 | `ft sync --rebuild` | Full re-crawl of all bookmarks |
 | `ft sync --continue` | Resume a paused or interrupted sync from the saved cursor |
-| `ft sync --gaps` | Backfill quoted tweets, expand truncated/X Article text, enrich linked articles, and fill any media gaps |
+| `ft sync --gaps` | Backfill quoted tweets, expand truncated/X Article text, enrich linked articles, and fill any media gaps (media fetched here is tagged on the next `ft sync --classify`) |
 | `ft sync --folders` | Also sync X bookmark folder tags (read-only mirror of X state) |
 | `ft sync --folder <name>` | Sync a single folder by name (exact or unambiguous prefix) |
-| `ft sync --classify` | Sync then classify new bookmarks with LLM |
+| `ft sync --classify` | Sync, fetch media, and run the taste vision pass for downloaded assets (regardless of new bookmark count) |
 | `ft sync --api` | Sync via OAuth API (cross-platform) |
 | `ft auth` | Set up OAuth for API-based sync (optional) |
 
@@ -83,7 +83,12 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
 | `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
+| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract; supports bounded dry runs, retries, and explicit re-tag flags |
+| `ft taste export [--out <path>]` | Export durable per-asset taste rows as JSONL |
+| `ft taste import <path>` | Restore taste rows from JSONL; legacy corpus imports use `--crosswalk <path> --corpus <path> [--db <path>]` |
 | `ft model` | View or change the default LLM engine |
+
+`taste-skip.json` is a committed JSON array of entries with `path`, `reason`, and `date`; matching media paths are excluded from the taste worklist and reported as skipped. `ft sync --gaps` returns after its media fetch, so those newly downloaded assets are picked up by the next `ft sync --classify` run.
 
 ### Knowledge base
 

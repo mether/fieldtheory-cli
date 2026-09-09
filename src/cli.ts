@@ -24,7 +24,7 @@ import {
 import { formatClassificationSummary } from './bookmark-classify.js';
 import { classifyWithLlm, classifyDomainsWithLlm } from './bookmark-classify-llm.js';
 import { resolveEngine, detectAvailableEngines } from './engine.js';
-import { loadPreferences, savePreferences } from './preferences.js';
+import { loadPreferences, savePreferences, tasteContractPath } from './preferences.js';
 import { compileMd } from './md.js';
 import { cleanWikiFences } from './md-fence.js';
 import { askMd } from './md-ask.js';
@@ -148,6 +148,9 @@ import { formatSeedCandidates, queryRandomSeedCandidates, querySeedCandidates } 
 import { formatSeedOrganization, organizeSeedCandidatesBy } from './seeds-organize.js';
 import { modelOrganizeSeeds } from './seeds-model.js';
 import { saveSeedFromCandidates } from './seeds-save.js';
+import { runTasteClassify, type TasteClassifyOptions } from './taste-classify.js';
+import { exportJsonl, importJsonl } from './taste-store.js';
+import { runTasteImport } from './taste-import.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -778,37 +781,47 @@ export function buildCli() {
     return idx.newRecords;
   }
 
-  async function classifyNew(override?: string): Promise<void> {
-    const engine = await resolveEngine({ override });
-
-    const start = Date.now();
-    process.stderr.write('  Classifying new bookmarks (categories)...\n');
-    const catResult = await classifyWithLlm({
-      engine,
-      onBatch: (done: number, total: number) => {
-        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-        const elapsed = Math.round((Date.now() - start) / 1000);
-        process.stderr.write(`  Categories: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
-      },
-    });
-    if (catResult.classified > 0) {
-      process.stderr.write(`  \u2713 ${catResult.classified} categorized\n`);
+  function parseTasteCeiling(value: string): number {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new InvalidArgumentError('value must be a finite non-negative number');
     }
+    return parsed;
+  }
 
-    const domStart = Date.now();
-    process.stderr.write('  Classifying new bookmarks (domains)...\n');
-    const domResult = await classifyDomainsWithLlm({
-      engine,
-      all: false,
-      onBatch: (done: number, total: number) => {
-        const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-        const elapsed = Math.round((Date.now() - domStart) / 1000);
-        process.stderr.write(`  Domains: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
-      },
-    });
-    if (domResult.classified > 0) {
-      process.stderr.write(`  \u2713 ${domResult.classified} domains assigned\n`);
+  function envTasteCeiling(name: string): number | undefined {
+    const raw = process.env[name];
+    return raw == null || raw.trim() === '' ? undefined : parseTasteCeiling(raw);
+  }
+
+  function readTasteAssetList(filePath: string): string[] {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown;
+    } catch (error) {
+      throw new Error(`Could not read taste asset list ${filePath}: ${(error as Error).message}`);
     }
+    if (!Array.isArray(parsed) || !parsed.every((value) => typeof value === 'string' && value.trim())) {
+      throw new Error(`Taste asset list must be a JSON array of asset keys: ${filePath}`);
+    }
+    return parsed as string[];
+  }
+
+  async function runTastePass(options: TasteClassifyOptions = {}) {
+    const summary = await runTasteClassify({
+      ...options,
+      contractPath: options.contractPath ?? tasteContractPath(),
+    });
+    const counts = summary.worklistCounts;
+    const suffix = summary.stopReason === 'complete' ? '' : `; stopped at ${summary.stopReason}`;
+    process.stderr.write(
+      `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.skipped} skipped, `
+      + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / ${counts.videos} video${suffix}\n`,
+    );
+    if (summary.costUsd > 0) process.stderr.write(`  Taste cost: $${summary.costUsd.toFixed(2)}\n`);
+    if (summary.stopDetail) process.stderr.write(`  Taste stop: ${summary.stopDetail}\n`);
+    if (summary.exitCode !== 0) process.exitCode = summary.exitCode;
+    return summary;
   }
 
   program
@@ -832,7 +845,7 @@ export function buildCli() {
     .option('--continue', 'Resume a previous sync that was interrupted or hit the page limit', false)
     .option('--gaps', 'Backfill missing data (quoted tweets, truncated articles, linked article content)', false)
     .option('--yes', 'Skip confirmation prompts', false)
-    .option('--classify', 'Classify new bookmarks with LLM after syncing', false)
+    .option('--classify', 'Run the taste vision pass after syncing media', false)
     .option('--no-media', 'Skip downloading media assets after syncing (default: media is downloaded)')
     .option('--media-max-bytes <n>', 'Per-asset byte limit for media downloads (default: 200 MB)', (v: string) => Number(v), DEFAULT_MEDIA_MAX_BYTES)
     .option('--skip-profile-images', 'Skip downloading author profile images', false)
@@ -1000,9 +1013,13 @@ export function buildCli() {
           console.log(`  \u2713 Data: ${dataDir()}\n`);
           warnIfEmpty(result.totalBookmarks);
           await postSyncMediaFetch();
-          const newCount = await rebuildIndex();
-          if (options.classify && newCount > 0) {
-            await classifyNew(engineOverride);
+          await rebuildIndex();
+          if (options.classify) {
+            await runTastePass({
+              engine: engineOverride,
+              maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
+              maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+            });
           }
         } else {
           const startTime = Date.now();
@@ -1142,9 +1159,13 @@ export function buildCli() {
 
           await postSyncMediaFetch();
 
-          const newCount = await rebuildIndex();
-          if (options.classify && newCount > 0) {
-            await classifyNew(engineOverride);
+          await rebuildIndex();
+          if (options.classify) {
+            await runTastePass({
+              engine: engineOverride,
+              maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
+              maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+            });
           }
         }
 
@@ -1339,6 +1360,84 @@ export function buildCli() {
     .action(safe(async () => {
       if (!requireIndex()) return;
       console.log(await renderViz());
+    }));
+
+  // ── taste ───────────────────────────────────────────────────────────────
+
+  const taste = program
+    .command('taste')
+    .description('Manage arrival-time taste tags');
+
+  taste
+    .command('export')
+    .description('Export durable taste rows as JSONL')
+    .option('--out <path>', 'Write to this path instead of the default taste export')
+    .action(safe(async (options) => {
+      const count = await exportJsonl(options.out ? String(options.out) : undefined);
+      console.log(`Exported ${count} taste rows${options.out ? ` to ${options.out}` : ''}.`);
+    }));
+
+  taste
+    .command('import')
+    .description('Import taste rows, or import the legacy corpus through a crosswalk')
+    .argument('[path]', 'Taste JSONL export path (legacy imports use --crosswalk and --corpus)')
+    .option('--crosswalk <path>', 'Legacy asset crosswalk JSON')
+    .option('--corpus <path>', 'Legacy taste corpus JSON')
+    .option('--db <path>', 'Database path to receive imported rows')
+    .option('--manifest <path>', 'Media manifest path used for cover detection')
+    .option('--bookmarks <path>', 'Bookmarks JSONL path used for cover detection')
+    .action(safe(async (filePath: string | undefined, options) => {
+      const crosswalk = options.crosswalk ? String(options.crosswalk) : undefined;
+      const corpus = options.corpus ? String(options.corpus) : undefined;
+      if (crosswalk || corpus) {
+        if (!crosswalk || !corpus) throw new Error('Taste legacy import requires both --crosswalk and --corpus.');
+        const result = await runTasteImport({
+          crosswalkPath: crosswalk,
+          corpusPath: corpus,
+          ...(options.db ? { dbPath: String(options.db) } : {}),
+          ...(options.manifest ? { manifestPath: String(options.manifest) } : {}),
+          ...(options.bookmarks ? { bookmarksPath: String(options.bookmarks) } : {}),
+        });
+        console.log(`Imported ${result.imported} taste rows (${result.skipped} skipped, ${result.unmatched} unmatched).`);
+        return;
+      }
+      if (!filePath) throw new Error('Provide an export path, or pass --crosswalk and --corpus for a legacy import.');
+      const count = await importJsonl(filePath);
+      console.log(`Imported ${count} taste rows.`);
+    }));
+
+  program
+    .command('classify-taste')
+    .description('Vision-tag downloaded media with the mack-taste contract')
+    .option('--limit <n>', 'Tag at most N assets', parsePositiveInteger)
+    .option('--assets <json>', 'JSON file containing the exact asset keys to tag')
+    .option('--max-assets <n>', 'Per-run asset ceiling', parseTasteCeiling)
+    .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
+    .option('--dry-run', 'Print worklist counts without invoking an engine', false)
+    .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
+    .option('--retag-legacy', 'Include legacy corpus rows', false)
+    .option('--retry-unknown', 'Retry attempts with no recorded result', false)
+    .addOption(engineOption())
+    .action(safe(async (options) => {
+      if (!requireData()) return;
+      const assets = options.assets ? readTasteAssetList(String(options.assets)) : undefined;
+      const summary = await runTastePass({
+        ...(assets ? { assets } : {}),
+        ...(options.limit != null ? { limit: Number(options.limit) } : {}),
+        ...(options.maxAssets != null ? { maxAssets: Number(options.maxAssets) } : {}),
+        ...(options.maxCostUsd != null ? { maxCostUsd: Number(options.maxCostUsd) } : {}),
+        ...(options.dryRun ? { dryRun: true } : {}),
+        ...(options.retagStale ? { retagStale: true } : {}),
+        ...(options.retagLegacy ? { retagLegacy: true } : {}),
+        ...(options.retryUnknown ? { retryUnknown: true } : {}),
+        ...(options.engine ? { engine: String(options.engine) } : {}),
+      });
+      if (summary.dryRun) {
+        process.stdout.write(
+          `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `
+          + `${summary.worklistCounts.pendingMp4} pending mp4; ${summary.worklistCounts.skippedProfile} profile skipped.\n`,
+        );
+      }
     }));
 
   // ── classify ────────────────────────────────────────────────────────────
