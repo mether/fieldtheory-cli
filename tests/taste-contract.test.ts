@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  loadTasteContract,
+  prompt,
+  schemaFor,
+  validateRecord,
+  type JsonObject,
+} from '../src/taste-contract.js';
+import { savePreferences, tasteContractPath } from '../src/preferences.js';
+
+const fixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema.json');
+
+function stillRecord(overrides: JsonObject = {}): JsonObject {
+  return {
+    surface_type: 'dashboard_saas',
+    subtype: 'overview',
+    palette: 'dark_neutral',
+    accent_hue: 'electric_blue',
+    type_treatment: 'refined_sans',
+    layout: 'card_based',
+    dimensionality: 'flat',
+    density: 'medium',
+    mood: 'clinical_technical',
+    motifs: ['dot_grid'],
+    notes: 'Fraud-risk analytics dashboard with metric cards and a data table.',
+    relevance: 'design_relevant',
+    elements: ['chart', 'table'],
+    summary: 'A midnight operations cockpit',
+    key_takeaway: 'Keep the alert hierarchy calm and legible.',
+    reuse_notes: 'Useful for dense operational products.',
+    other_values: {},
+    ...overrides,
+  };
+}
+
+function videoRecord(overrides: JsonObject = {}): JsonObject {
+  return {
+    ...stillRecord(),
+    media_kind: 'video',
+    motion_pacing: 'snappy',
+    motion_easing: 'smooth_eased',
+    motion_transition: 'in_place_update',
+    motion_role: 'functional_ui_feedback',
+    motion_devices: ['build_on_reveal'],
+    ...overrides,
+  };
+}
+
+test('loads the frozen contract and exposes its schema and prompt', () => {
+  const loaded = loadTasteContract(fixturePath);
+  assert.equal(loaded.prompt, loaded.contract.prompt);
+  assert.equal(prompt, loaded.contract.prompt);
+  assert.equal(schemaFor('still').type, 'object');
+  assert.equal(loaded.schemaFor('video').properties.media_kind.const, 'video');
+});
+
+test('rejects a vocabulary hash mismatch and names stored and recomputed values', () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'ft-taste-contract-'));
+  try {
+    const changed = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as JsonObject;
+    const vocabulary = changed.vocabulary as JsonObject;
+    const dimensions = vocabulary.dimensions as JsonObject;
+    const surfaceValues = dimensions.surface_type as string[];
+    surfaceValues[0] = `${surfaceValues[0]}_changed`;
+    const candidate = path.join(tempDir, 'changed.json');
+    writeFileSync(candidate, JSON.stringify(changed));
+    assert.throws(
+      () => loadTasteContract(candidate),
+      /vocabulary_sha256 mismatch: stored [0-9a-f]+, recomputed [0-9a-f]+/,
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('rejects a subtype belonging to another surface', () => {
+  const loaded = loadTasteContract(fixturePath);
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ subtype: 'hero' }), 'still'),
+    /subtype is invalid for surface_type dashboard_saas/,
+  );
+});
+
+test('video records require every motion facet and still records carry none', () => {
+  const loaded = loadTasteContract(fixturePath);
+  const missingPacing = videoRecord();
+  delete missingPacing.motion_pacing;
+  assert.throws(() => loaded.validateRecord(missingPacing, 'video'), /motion_pacing is required/);
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ motion_pacing: 'snappy' }), 'still'),
+    /motion_pacing is not allowed/,
+  );
+});
+
+test('other selections require explanations and explanations require a matching other', () => {
+  const loaded = loadTasteContract(fixturePath);
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ palette: 'other' }), 'still'),
+    /other_values\.palette is required/,
+  );
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ other_values: { palette: 'warm sepia' } }), 'still'),
+    /other_values\.palette has no matching other selection/,
+  );
+});
+
+test('valid still and video records pass validation without mutating input', () => {
+  const loaded = loadTasteContract(fixturePath);
+  const still = stillRecord();
+  const video = videoRecord();
+  const stillResult = validateRecord(still, 'still');
+  const videoResult = loaded.validateRecord(video, 'video');
+  assert.equal(stillResult.media_kind, 'still');
+  assert.equal(videoResult.media_kind, 'video');
+  assert.deepEqual(still.media_kind, undefined);
+  assert.equal(video.motion_pacing, 'snappy');
+});
+
+test('taste contract preference defaults to unset and FT_TASTE_CONTRACT overrides it', () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'ft-taste-preferences-'));
+  const oldDataDir = process.env.FT_DATA_DIR;
+  const oldContract = process.env.FT_TASTE_CONTRACT;
+  try {
+    process.env.FT_DATA_DIR = tempDir;
+    delete process.env.FT_TASTE_CONTRACT;
+    assert.equal(tasteContractPath(), undefined);
+    savePreferences({ taste: { contractPath: '/from/preferences.json' } });
+    assert.equal(tasteContractPath(), '/from/preferences.json');
+    process.env.FT_TASTE_CONTRACT = '/from/environment.json';
+    assert.equal(tasteContractPath(), '/from/environment.json');
+  } finally {
+    if (oldDataDir === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = oldDataDir;
+    if (oldContract === undefined) delete process.env.FT_TASTE_CONTRACT;
+    else process.env.FT_TASTE_CONTRACT = oldContract;
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
