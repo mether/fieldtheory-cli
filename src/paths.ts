@@ -418,3 +418,5 @@ function safeReadDir(dir: string): string[] {
     return [];
   }
 }
+
+export function bookmarkFramesDir(): string { return path.join(dataDir(), 'frames'); }
