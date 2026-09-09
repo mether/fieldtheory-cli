@@ -801,10 +801,17 @@ export function buildCli() {
     } catch (error) {
       throw new Error(`Could not read taste asset list ${filePath}: ${(error as Error).message}`);
     }
-    if (!Array.isArray(parsed) || !parsed.every((value) => typeof value === 'string' && value.trim())) {
+    // Calibration samples carry stratification metadata beside their key list;
+    // accept that object shape while retaining the plain-array interface.
+    const values = Array.isArray(parsed)
+      ? parsed
+      : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { asset_keys?: unknown }).asset_keys)
+        ? (parsed as { asset_keys: unknown[] }).asset_keys
+        : undefined);
+    if (!values || !values.every((value) => typeof value === 'string' && value.trim())) {
       throw new Error(`Taste asset list must be a JSON array of asset keys: ${filePath}`);
     }
-    return parsed as string[];
+    return values as string[];
   }
 
   async function runTastePass(options: TasteClassifyOptions = {}) {
@@ -1414,6 +1421,7 @@ export function buildCli() {
     .option('--max-assets <n>', 'Per-run asset ceiling', parseTasteCeiling)
     .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
     .option('--dry-run', 'Print worklist counts without invoking an engine', false)
+    .option('--json', 'Print dry-run counts and worklist keys as JSON', false)
     .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
@@ -1433,10 +1441,15 @@ export function buildCli() {
         ...(options.engine ? { engine: String(options.engine) } : {}),
       });
       if (summary.dryRun) {
-        process.stdout.write(
-          `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `
-          + `${summary.worklistCounts.pendingMp4} pending mp4; ${summary.worklistCounts.skippedProfile} profile skipped.\n`,
-        );
+        if (options.json) {
+          const keys = summary.worklistKeys ?? [];
+          process.stdout.write(`${JSON.stringify({ worklistCounts: summary.worklistCounts, keys })}\n`);
+        } else {
+          process.stdout.write(
+            `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `
+            + `${summary.worklistCounts.pendingMp4} pending mp4; ${summary.worklistCounts.skippedProfile} profile skipped.\n`,
+          );
+        }
       }
     }));
 

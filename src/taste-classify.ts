@@ -240,6 +240,8 @@ export interface TasteClassifySummary {
   stopDetail?: string;
   lastError?: string;
   worklistCounts: WorklistCounts;
+  /** Exact post-join asset keys for dry-run consumers (calibration/QA). */
+  worklistKeys?: string[];
   dryRun?: boolean;
 }
 
@@ -762,6 +764,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     exitCode: 0,
     failureStreak: 0,
     worklistCounts: summaryCounts(built),
+    worklistKeys: built.worklist.map((entry) => entry.assetKey),
     ...(options.dryRun ? { dryRun: true } : {}),
   };
   if (options.dryRun) return summary;
