@@ -120,6 +120,14 @@ export function bookmarkMediaManifestPath(): string {
   return path.join(dataDir(), 'media-manifest.json');
 }
 
+export function tasteExportPath(): string {
+  return path.join(dataDir(), 'taste-export.jsonl');
+}
+
+export function tasteAttemptsPath(): string {
+  return path.join(dataDir(), 'taste-attempts.jsonl');
+}
+
 export function twitterBookmarksIndexPath(): string {
   return path.join(dataDir(), 'bookmarks.db');
 }

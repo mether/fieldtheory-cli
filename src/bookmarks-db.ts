@@ -290,6 +290,8 @@ function initSchema(db: Database): void {
     tokenize='porter unicode61'
   )`);
 
+  ensureTasteSchema(db);
+
   db.run("REPLACE INTO meta VALUES ('schema_version', ?)", [String(SCHEMA_VERSION)]);
 }
 
@@ -307,6 +309,127 @@ function columnExists(db: Database, table: string, column: string): boolean {
 function ensureColumn(db: Database, table: string, column: string, definition: string): void {
   if (columnExists(db, table, column)) return;
   db.run(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+/**
+ * Taste storage is deliberately kept out of the upstream schema version.  The
+ * fork can therefore be rebased over an upstream migration without claiming a
+ * schema version it does not own.
+ */
+export function ensureTasteSchema(db: Database): void {
+  db.run(`CREATE TABLE IF NOT EXISTS bookmark_media_taste (
+    asset_key TEXT PRIMARY KEY,
+    bookmark_id TEXT,
+    tweet_id TEXT,
+    source_url TEXT,
+    local_path TEXT,
+    media_kind TEXT,
+    cover_of TEXT,
+    pending_mp4 INTEGER,
+    record_json TEXT NOT NULL,
+    vocabulary_sha256 TEXT,
+    prompt_sha256 TEXT,
+    lineage TEXT,
+    engine TEXT,
+    model TEXT,
+    cost_usd REAL,
+    tagged_at TEXT
+  )`);
+
+  // An empty database used by taste import may not have bookmarks yet.  The
+  // external-content FTS table is created as soon as the content table exists.
+  const bookmarks = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='bookmarks'");
+  if (bookmarks.length === 0 || bookmarks[0].values.length === 0) return;
+
+  ensureColumn(db, 'bookmarks', 'taste_text', 'TEXT');
+  db.run(`CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_taste_fts USING fts5(
+    taste_text,
+    content=bookmarks,
+    content_rowid=rowid,
+    tokenize="unicode61 tokenchars '_'"
+  )`);
+}
+
+function tasteTextForRecord(recordJson: string): string {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(recordJson);
+  } catch {
+    return '';
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '';
+
+  const pairs: string[] = [];
+  const seen = new Set<string>();
+  const prose: string[] = [];
+  for (const [field, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (field === 'summary' || field === 'notes') {
+      if (typeof value === 'string' && value.trim()) prose.push(value.trim());
+      continue;
+    }
+    // These are provenance/escape-hatch fields, not searchable dimensions.
+    if (field === 'other_values' || field === 'media_kind' || field === 'key_takeaway' || field === 'reuse_notes') continue;
+    const values = Array.isArray(value) ? value : [value];
+    for (const item of values) {
+      if (typeof item !== 'string' || !item.trim()) continue;
+      const pair = `${field}:${item}`;
+      if (!seen.has(pair)) {
+        seen.add(pair);
+        pairs.push(pair);
+      }
+    }
+  }
+  return [...pairs, ...prose].join(' ');
+}
+
+/** Recompute derived taste text and its external-content FTS rows. */
+export function rebuildTasteDerived(db: Database, bookmarkIds?: Iterable<string>): void {
+  ensureTasteSchema(db);
+  const bookmarks = db.exec("SELECT name FROM sqlite_master WHERE type='table' AND name='bookmarks'");
+  if (bookmarks.length === 0 || bookmarks[0].values.length === 0) return;
+  const requested = bookmarkIds ? [...new Set(bookmarkIds)] : undefined;
+  const rows = db.exec(`SELECT bookmark_id, record_json FROM bookmark_media_taste ORDER BY asset_key`);
+  const texts = new Map<string, string[]>();
+  for (const row of rows[0]?.values ?? []) {
+    const bookmarkId = row[0];
+    if (typeof bookmarkId !== 'string' || !bookmarkId) continue;
+    if (requested && !requested.includes(bookmarkId)) continue;
+    const text = tasteTextForRecord(String(row[1] ?? ''));
+    if (text) texts.set(bookmarkId, [...(texts.get(bookmarkId) ?? []), text]);
+    else if (!texts.has(bookmarkId)) texts.set(bookmarkId, []);
+  }
+
+  const targets = requested ?? [...texts.keys()];
+  for (const bookmarkId of targets) {
+    const combined = texts.get(bookmarkId) ?? [];
+    const pairs = new Set<string>();
+    const prose: string[] = [];
+    for (const text of combined) {
+      for (const token of text.split(' ')) {
+        if (/^[^:]+:[^:]+$/.test(token)) pairs.add(token);
+        else if (token.trim()) prose.push(token);
+      }
+    }
+    const tasteText = [...pairs, ...prose].join(' ').trim();
+    const bookmarkRows = db.exec('SELECT rowid FROM bookmarks WHERE id = ?', [bookmarkId]);
+    const rowid = bookmarkRows[0]?.values?.[0]?.[0];
+    if (rowid == null) continue;
+    db.run('UPDATE bookmarks SET taste_text = ? WHERE id = ?', [tasteText || null, bookmarkId]);
+    try {
+      db.run('DELETE FROM bookmarks_taste_fts WHERE rowid = ?', [rowid]);
+      if (tasteText) db.run('INSERT INTO bookmarks_taste_fts(rowid, taste_text) VALUES (?, ?)', [rowid, tasteText]);
+    } catch {
+      // The table is present in normal indexes; an import into a DB without
+      // bookmarks defers creating its derived index until buildIndex.
+    }
+  }
+  if (!requested) {
+    try {
+      db.run("INSERT INTO bookmarks_taste_fts(bookmarks_taste_fts) VALUES('rebuild')");
+    } catch {
+      // A DB created solely for taste import has no bookmarks FTS content yet.
+    }
+  }
 }
 
 function ftsHasColumn(db: Database, column: string): boolean {
@@ -359,6 +482,8 @@ function ensureMigrations(db: Database): void {
     }
   }
 
+  ensureTasteSchema(db);
+
   db.run("REPLACE INTO meta VALUES ('schema_version', ?)", [String(SCHEMA_VERSION)]);
 }
 
@@ -390,7 +515,15 @@ function insertRecord(db: Database, r: BookmarkRecord, preserved?: PreservedBook
   const githubUrls = [...new Set([...githubMatches.map((m) => `https://${m}`), ...githubFromLinks])];
 
   db.run(
-    `INSERT OR REPLACE INTO bookmarks VALUES (${Array(37).fill('?').join(',')})`,
+    `INSERT OR REPLACE INTO bookmarks
+     (id, tweet_id, url, text, author_handle, author_name, author_profile_image_url,
+      posted_at, bookmarked_at, synced_at, conversation_id, in_reply_to_status_id,
+      quoted_status_id, language, like_count, repost_count, reply_count, quote_count,
+      bookmark_count, view_count, media_count, link_count, links_json, tags_json,
+      ingested_via, categories, primary_category, github_urls, domains, primary_domain,
+      quoted_tweet_json, article_title, article_text, article_site, enriched_at,
+      folder_ids, folder_names)
+     VALUES (${Array(37).fill('?').join(',')})`,
     [
       r.id,
       r.tweetId,
@@ -497,6 +630,9 @@ export async function buildIndex(options?: { force?: boolean }): Promise<{ dbPat
 
     // Rebuild FTS index from content table
     db.run(`INSERT INTO bookmarks_fts(bookmarks_fts) VALUES('rebuild')`);
+    // Taste rows are the source of truth; rebuild their derived bookmark text
+    // after a force rebuild (which intentionally drops only upstream tables).
+    rebuildTasteDerived(db);
 
     saveDb(db, dbPath);
     const totalRows = db.exec('SELECT COUNT(*) FROM bookmarks')[0]?.values[0]?.[0] as number;
