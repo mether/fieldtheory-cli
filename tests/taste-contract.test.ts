@@ -14,6 +14,7 @@ import {
 import { savePreferences, tasteContractPath } from '../src/preferences.js';
 
 const fixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema.json');
+const v2FixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema-v2.json');
 
 function stillRecord(overrides: JsonObject = {}): JsonObject {
   return {
@@ -51,12 +52,70 @@ function videoRecord(overrides: JsonObject = {}): JsonObject {
   };
 }
 
+function v2StillRecord(overrides: JsonObject = {}): JsonObject {
+  return {
+    evidence: ['near-black dashboard canvas', 'medium sans-serif labels'],
+    search_terms: ['fraud risk', 'analytics dashboard', 'metric cards', 'dense table', 'operations', 'investigations'],
+    visible_text: 'Open investigations 42',
+    ambiguous: [],
+    media_kind: 'still',
+    surface_type: 'dashboard_saas',
+    subtype: 'overview',
+    palette: 'dark_neutral',
+    accent_hue: 'electric_blue',
+    type_treatment: 'refined_sans',
+    layout: 'card_based',
+    dimensionality: 'flat',
+    density: 'medium',
+    mood: 'clinical_technical',
+    motifs: ['dot_grid'],
+    notes: 'Fraud-risk analytics dashboard with metric cards and a data table.',
+    relevance: 'design_relevant',
+    elements: ['chart', 'table'],
+    summary: 'A midnight operations cockpit',
+    key_takeaway: 'Keep the alert hierarchy calm and legible.',
+    reuse_notes: 'Useful for dense operational products.',
+    other_values: {},
+    ...overrides,
+  };
+}
+
 test('loads the frozen contract and exposes its schema and prompt', () => {
   const loaded = loadTasteContract(fixturePath);
   assert.equal(loaded.prompt, loaded.contract.prompt);
   assert.equal(prompt, loaded.contract.prompt);
   assert.equal(schemaFor('still').type, 'object');
   assert.equal(loaded.schemaFor('video').properties.media_kind.const, 'video');
+});
+
+test('loads the v2 fixture and validates its required evidence fields', () => {
+  const loaded = loadTasteContract(v2FixturePath);
+  assert.equal(loaded.contract.contract_version, 2);
+  const valid = loaded.validateRecord(v2StillRecord(), 'still');
+  assert.equal(valid.media_kind, 'still');
+
+  const missingEvidence = v2StillRecord();
+  delete missingEvidence.evidence;
+  assert.throws(
+    () => loaded.validateRecord(missingEvidence, 'still'),
+    /\$\.evidence is required/,
+  );
+});
+
+test('rejects an unsupported taste contract version with the existing error', () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'ft-taste-contract-'));
+  try {
+    const changed = JSON.parse(fs.readFileSync(v2FixturePath, 'utf8')) as JsonObject;
+    changed.contract_version = 3;
+    const candidate = path.join(tempDir, 'version-3.json');
+    writeFileSync(candidate, JSON.stringify(changed));
+    assert.throws(
+      () => loadTasteContract(candidate),
+      /Unsupported taste contract version: 3/,
+    );
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test('rejects a vocabulary hash mismatch and names stored and recomputed values', () => {

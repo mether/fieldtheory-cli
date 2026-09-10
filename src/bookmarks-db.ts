@@ -369,7 +369,10 @@ function tasteTextForRecord(recordJson: string): string {
   const pairs: string[] = [];
   const seen = new Set<string>();
   const prose: string[] = [];
-  const retrievalProseFields = new Set(['evidence', 'search_terms', 'visible_text']);
+  // These contract-defined fields are indexed as raw retrieval text. Keep the
+  // list explicit so v2's evidence/retrieval fields are not dropped from FTS;
+  // all other record fields continue through the generic schema-shaped loop.
+  const retrievalProseFields = new Set(['evidence', 'search_terms', 'visible_text', 'ambiguous']);
   for (const [field, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (field === 'summary' || field === 'notes' || retrievalProseFields.has(field)) {
       const values = Array.isArray(value) ? value : [value];

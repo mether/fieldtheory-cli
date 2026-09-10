@@ -32,6 +32,8 @@ export interface LoadedTasteContract {
 /** The prompt from the most recently loaded contract. */
 export let prompt = '';
 
+const SUPPORTED_CONTRACT_VERSIONS = new Set<number>([1, 2]);
+
 function isObject(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -76,13 +78,28 @@ function validateSchemaNode(value: unknown, schema: JsonObject, location: string
     if (typeof schema.minLength === 'number' && value.trim().length < schema.minLength) {
       throw new Error(`${location} must not be empty`);
     }
+    if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
+      throw new Error(`${location} must be at most ${schema.maxLength} characters`);
+    }
+    if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)) {
+      throw new Error(`${location} does not match the required pattern`);
+    }
     return;
   }
 
   if (schema.type === 'array') {
     if (!Array.isArray(value)) throw new Error(`${location} must be an array`);
+    if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
+      throw new Error(`${location} has fewer than ${schema.minItems} items`);
+    }
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
       throw new Error(`${location} has more than ${schema.maxItems} items`);
+    }
+    if (schema.uniqueItems === true) {
+      const serialized = value.map((item) => JSON.stringify(item));
+      if (new Set(serialized).size !== serialized.length) {
+        throw new Error(`${location} must contain unique items`);
+      }
     }
     const itemSchema = schema.items;
     if (isObject(itemSchema)) {
@@ -112,6 +129,13 @@ function validateSchemaNode(value: unknown, schema: JsonObject, location: string
       }
     }
   }
+}
+
+function schemaAllowsOther(schema: unknown): boolean {
+  if (!isObject(schema)) return false;
+  if (Array.isArray(schema.enum) && schema.enum.includes('other')) return true;
+  const items = schema.items;
+  return isObject(items) && Array.isArray(items.enum) && items.enum.includes('other');
 }
 
 function selectedOther(value: unknown): boolean {
@@ -144,7 +168,6 @@ function validateContractRecord(
   }
 
   const vocabulary = contract.vocabulary;
-  const dimensions = isObject(vocabulary.dimensions) ? vocabulary.dimensions : {};
   const subtypeDimensions = isObject(vocabulary.subtype_dimensions)
     ? vocabulary.subtype_dimensions
     : {};
@@ -171,13 +194,9 @@ function validateContractRecord(
   const otherValues = record.other_values;
   const otherMap = isObject(otherValues) ? otherValues : {};
   const selectable: Record<string, unknown> = {};
-  for (const [field] of Object.entries(dimensions)) selectable[field] = record[field];
-  selectable.motifs = record.motifs;
-  selectable.elements = record.elements;
-  if (mediaKind === 'video') {
-    const motionDimensions = isObject(vocabulary.motion_dimensions) ? vocabulary.motion_dimensions : {};
-    for (const [field] of Object.entries(motionDimensions)) selectable[field] = record[field];
-    selectable.motion_devices = record.motion_devices;
+  const properties = isObject(schema.properties) ? schema.properties : {};
+  for (const [field, fieldSchema] of Object.entries(properties)) {
+    if (schemaAllowsOther(fieldSchema)) selectable[field] = record[field];
   }
 
   for (const [field, value] of Object.entries(selectable)) {
@@ -205,7 +224,7 @@ export function loadTasteContract(contractPath: string): LoadedTasteContract {
     throw new Error(`Taste contract could not be read as JSON: ${(error as Error).message}`);
   }
   if (!isObject(parsed)) throw new Error('Taste contract must be a JSON object.');
-  if (parsed.contract_version !== 1) {
+  if (!SUPPORTED_CONTRACT_VERSIONS.has(parsed.contract_version as number)) {
     throw new Error(`Unsupported taste contract version: ${String(parsed.contract_version)}`);
   }
   if (typeof parsed.prompt !== 'string') throw new Error('Taste contract is missing its prompt.');

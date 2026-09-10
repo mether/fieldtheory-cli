@@ -1,0 +1,973 @@
+{
+  "contract_version": 2,
+  "default_media_kind": "still",
+  "hashes": {
+    "canonicalization": "json:sort_keys,separators=(',',':'),ensure_ascii=False,utf-8",
+    "prompt_sha256": "cc91a831132dd1a7c9009a5608198a3ead68e8d2c6528393fb67dbe58f3cb925",
+    "vocabulary_inputs": [
+      "vocabulary",
+      "record_schemas"
+    ],
+    "vocabulary_sha256": "dc3cef0cda0b5c789f576dc5e3e8073a1776f1f13a496e70810af13762e0a523"
+  },
+  "media_kinds": [
+    "still",
+    "video"
+  ],
+  "prompt": "# Design-taste tagging \u2014 single image\n\nYou are tagging **one** design still against a fixed controlled vocabulary. Read\nthe image with the Read tool, then emit exactly one structured record. Do not\nwrite prose around it \u2014 your structured output *is* the deliverable.\n\n## What you receive\n\n- One image file path (read it).\n- An optional tweet caption for context. The caption is advisory only \u2014 tag what\n  you **see in the image**, not what the caption claims. If they disagree, the\n  image wins.\n\n## What you emit\n\nOne record with these fields. Write the evidence and retrieval fields **first**, in\nthe order shown, before making the labels. Every single-select dimension takes\n**exactly one** value from its list. `motifs` takes **zero or more**.\n\n### Evidence and retrieval fields (write first)\n\n- **evidence** \u2014 2\u20134 short strings of observed facts only: base colour, text scale, depth cues, and density cues; do not put labels, judgments, or inferred intent here.\n- **search_terms** \u2014 6\u201310 unique lowercase nouns or phrases for retrieval: include the visible product or brand name when present, the domain, chart/table types, and legible visible words.\n- **visible_text** \u2014 the legible headline, product name, or brand text verbatim, up to 120 characters; use an empty string when no text is legible.\n- **ambiguous** \u2014 zero or more borderline dimension names from `surface_type`, `palette`, `accent_hue`, `type_treatment`, `layout`, `dimensionality`, `density`, `mood`, and `relevance`; leave it empty when no call felt borderline.\n\n### Single-select dimensions\n\n- **surface_type** \u2014 what kind of artifact this is:\n  `dashboard_saas`, `brand_editorial`, `landing_web`, `mobile_app_ui`,\n  `3d_design_tool_ui`, `component_study`, `data_viz`, `marketing_graphic`,\n  `educational_explainer`, `other`\n\n  - `dashboard_saas` \u2014 A multi-view product interface for monitoring, operating, or analysing ongoing work.\n  - `brand_editorial` \u2014 A brand-led page or identity system where typography, logos, and editorial composition carry the artifact.\n  - `landing_web` \u2014 A promotional or informational web page designed to introduce a product, service, or idea.\n  - `mobile_app_ui` \u2014 An interface composed for a phone-sized app viewport, including app screens shown inside a device frame.\n  - `3d_design_tool_ui` \u2014 A tool interface for making or manipulating 3D scenes, objects, materials, or spatial assets.\n  - `component_study` \u2014 A focused specimen of one reusable UI component or interaction pattern rather than a whole product view.\n  - `data_viz` \u2014 A visual whose primary artifact is a chart, map, network, or other data-led composition.\n  - `marketing_graphic` \u2014 A campaign, announcement, poster, or social graphic whose message is the main artifact.\n  - `educational_explainer` \u2014 A teaching artifact that explains a concept with diagrams, steps, comparisons, or annotated visuals.\n  - `other` \u2014 A physical-object photo, mixed collage, or non-UI artwork, or another coherent artifact with no suitable listed surface; this is a normal catch-all for roughly one-fifth of corpus stills.\n\n  Surface-type tie-break: classify the dominant artifact rather than its topic or container\u2014when a physical-object photo, mixed collage, or non-UI artwork has no single listed surface, choose `other`, not a forced UI/category label; use a listed surface when a coherent UI, graphic, or explainer is the artifact itself.\n- **palette** \u2014 overall colour strategy (judge the base and the role of colour,\n  not the mere presence of a hue): `mono_plus_accent` is reserved for a\n  deliberately near-monochrome composition where one saturated colour is a\n  structural device carrying the design \u2014 for example, a large colour field or\n  fill, repeated structural wiring, or a single colour used as the artifact's\n  identity. A small mark can qualify when it is clearly the artifact's identity;\n  a small control or status colour cannot. `dark_neutral` is a dark, black, or\n  navy base with small or ordinary accents; `light_neutral` is a light, white,\n  or cream base under the same rule. Ordinary product accents include primary\n  buttons, links, status chips, and chart/data series; do not let `accent_hue`\n  alone determine `mono_plus_accent`. When unsure on a light or dark composition\n  with only small accents, choose the neutral base. The remaining values are\n  `pastel`, `duotone`, `full_color`, `grayscale`, `other`.\n- **accent_hue** \u2014 the dominant accent colour (`none` if there is no real accent):\n  `amber_gold`, `electric_blue`, `hot_pink_magenta`, `olive_green`, `red`,\n  `teal_cyan`, `purple_violet`, `none`, `other`\n- **type_treatment** \u2014 the typographic character:\n  `oversized_grotesk`, `refined_sans`, `serif_editorial`, `mono_terminal`,\n  `mixed_display`, `minimal_type`, `other`\n\n  - `oversized_grotesk` \u2014 A large, heavy sans-serif display treatment that dominates the composition.\n  - `refined_sans` \u2014 A controlled sans-serif system with polished proportions and restrained hierarchy.\n  - `serif_editorial` \u2014 Serif type supplies the main editorial voice in the headline or body, with supporting type allowed.\n  - `mono_terminal` \u2014 Monospaced type and terminal conventions are the defining visual language.\n  - `mixed_display` \u2014 Two or more contrasting display treatments intentionally share the visual hierarchy.\n  - `minimal_type` \u2014 Type is sparse, quiet, and subordinate to the composition rather than a visual feature.\n  - `other` \u2014 The typography has a distinct treatment that none of the listed typographic characters describes.\n\n  Type-treatment tie-break: when a serif headline clearly sets the voice and other type is supporting, choose `serif_editorial`, not `mixed_display`; use `mixed_display` only when contrasting display treatments share the hierarchy.\n- **layout** \u2014 the spatial organisation:\n  `editorial_grid`, `card_based`, `dense_functional`, `centered_minimal`,\n  `asymmetric_layered`, `annotated_breakdown`, `other`\n\n  - `editorial_grid` \u2014 Columns or rows create a publication-like rhythm for text, images, or editorial modules.\n  - `card_based` \u2014 Repeated bordered or elevated cards are the primary organising structure.\n  - `dense_functional` \u2014 A task-oriented interface packs controls, data, or states into a working information surface.\n  - `centered_minimal` \u2014 One central subject or message is surrounded by generous, deliberate negative space.\n  - `asymmetric_layered` \u2014 Unequal regions, overlaps, or floating layers create a deliberately off-balance composition.\n  - `annotated_breakdown` \u2014 A subject is surrounded by labels, callouts, leaders, or explanatory fragments that break it apart.\n  - `other` \u2014 The spatial organisation has no reasonable match among the listed layout structures.\n\n  Layout tie-break: when the primary read is task flow or information control, prefer `dense_functional` over `card_based`, `asymmetric_layered`, or `editorial_grid` even when modules are cards; choose an alternative only when its organising structure dominates.\n- **dimensionality** \u2014 the sense of depth / rendering:\n  `flat`, `subtle_depth_shadow`, `3d_render`, `glass_chrome_iridescent`,\n  `photographic`, `gradient_mesh_glow`, `other`\n\n  - `flat` \u2014 Planar shapes, colour, and type carry the image without meaningful elevation or realistic rendering.\n  - `subtle_depth_shadow` \u2014 Restrained shadows, borders, or elevation separate interface layers without becoming 3D material.\n  - `3d_render` \u2014 A rendered object or scene uses volumetric geometry, lighting, and perspective as the main visual.\n  - `glass_chrome_iridescent` \u2014 Translucent, reflective, metallic, or iridescent material effects create the depth.\n  - `photographic` \u2014 A camera-captured scene or object supplies the dominant realism and depth cues.\n  - `gradient_mesh_glow` \u2014 Layered gradients, glows, or mesh-like fields create an atmospheric sense of depth.\n  - `other` \u2014 The rendering or depth treatment is substantial but does not fit the listed dimensionality modes.\n\n  Dimensionality tie-break: when a planar interface has only faint card outlines or small shadows, choose `flat`, not `subtle_depth_shadow`; reserve `subtle_depth_shadow` for salient repeated elevation, and use `3d_render` or `photographic` when volumetric or camera-captured depth is the main visual.\n- **density** \u2014 how much is packed in: `sparse`, `medium`, `dense`\n\n  - `sparse` \u2014 One or a few subjects sit in generous negative space with little competing information.\n  - `medium` \u2014 Several grouped regions or controls are present but clear breathing room remains between them.\n  - `dense` \u2014 Many panels, labels, controls, rows, or marks compete closely across the working surface.\n\n  Density tie-break: on dense-vs-medium boundaries, prefer `dense` for high-information dashboards and docs with tightly packed panels, tables, controls, or labels; on medium-vs-sparse boundaries, prefer `medium` when grouped content still has breathing room, reserving `sparse` for compositions where negative space clearly dominates.\n- **mood** \u2014 the overall feeling:\n  `premium_industrial`, `terminal_hacker`, `ultra_minimal`, `playful_friendly`,\n  `warm_human`, `clinical_technical`, `editorial_serious`, `other`\n\n  - `premium_industrial` \u2014 Polished dark or neutral contrast, hard geometry, and product-like weight create a confident engineered feel.\n  - `terminal_hacker` \u2014 Monospaced tools, command-line cues, or developer-console darkness create an exploratory technical feel.\n  - `ultra_minimal` \u2014 Extreme reduction, quiet contrast, and abundant space make simplicity the dominant feeling.\n  - `playful_friendly` \u2014 Bright colour, soft forms, or expressive details make the artifact approachable and light.\n  - `warm_human` \u2014 Soft colour, tactile imagery, or conversational details create an intimate human feel.\n  - `clinical_technical` \u2014 Cool restraint, precise data presentation, and operational clarity create a diagnostic feel.\n  - `editorial_serious` \u2014 Deliberate typography, composed pacing, and considered contrast create an authoritative publication feel.\n  - `other` \u2014 The overall emotional register is clear but does not fit the listed mood vocabulary.\n\n  Mood tie-break: reserve `ultra_minimal` for reduction whose quietness is the dominant feeling; when dark contrast, hard geometry, numeric or operational content, or polished product framing adds weight, choose `premium_industrial`, not `ultra_minimal`.\n\n### Multi-tag dimension\n\n- **motifs** \u2014 zero or more recurring visual devices. Use `none` if there are\n  none; use `other` only for a device with no listed match:\n  `crop_marks_registration`, `dot_grid`, `annotation_leaders`, `monoline_icons`,\n  `big_numerals`, `schematic_linework`, `particle_field`, `wireframe_mesh`,\n  `other`, `none`\n\n### Always\n\n- **notes** \u2014 one or two sentences, required on every record (not only when\n  you pick `other`). First anchor the **subject** in plain retrieval-friendly\n  nouns: what the artifact is and what it is about (e.g. \"fraud-risk analytics\n  dashboard\", \"checkout flow\", \"portfolio tracker\"), naming visible chart\n  types, tables, metrics, and domain terms shown on screen. Then capture what\n  is **distinctive** about *this* image \u2014 the nuance the enums flatten (a\n  specific colour, a layout quirk, a standout detail). These notes are the\n  keyword-search index: a note without subject nouns makes the image\n  unfindable.\n- **relevance** \u2014 triage this image honestly:\n  - `design_relevant` \u2014 a real UI / brand / design artifact worth contrasting.\n  - `off_topic` \u2014 not a design artifact (a meme, a photo, a screenshot of text,\n    a chart unrelated to design craft).\n  - `wrong_format` \u2014 a design thing but unusable as a still (a tiny crop, a\n    cut-off frame, a video thumbnail with a play button).\n  - `low_quality_or_dupe` \u2014 too low-res to read, or a near-duplicate of another\n    still in the same set.\n\n  Do not inflate `design_relevant`. The contrast depends on honest triage.\n\n### Escape hatch (`other`)\n\nPick `other` for a single-select dimension **only** when no listed value fits.\nWhen you do, you **MUST** add an `other_values` entry keyed by the dimension name\nwith a short freeform label \u2014 e.g. `\"other_values\": {\"palette\": \"warm sepia wash\"}`.\nSame for a `motifs` value of `other`: add `other_values[\"motifs\"]`. **If you cannot\nname a label, you may not use `other` \u2014 pick the closest listed value instead.**\nPrefer a listed value whenever one is a reasonable fit; `other` is a last resort,\nnot a default.\n\n### Common mistakes to avoid (read this)\n\n- **Each dimension's value must come ONLY from that dimension's own list.** Never\n  borrow a value that belongs to a different dimension. Specifically:\n  - `flat`, `subtle_depth_shadow`, `3d_render`, `glass_chrome_iridescent`,\n    `photographic`, `gradient_mesh_glow` are **dimensionality** values \u2014 not\n    `palette` and not `accent_hue`.\n  - `wireframe_mesh` and `particle_field` are **motifs** \u2014 not `dimensionality`.\n  - `full_color`, `duotone`, `grayscale` etc. are **palette** values \u2014 not\n    `accent_hue` (accent_hue is a single colour family or `none`).\n  - `annotated_breakdown` is a **layout** value \u2014 not `surface_type`.\n  - `mono_terminal` is a **type_treatment** value \u2014 not a motif.\n- **`off_topic`, `wrong_format`, `low_quality_or_dupe`, `design_relevant` are\n  `relevance` values ONLY.** Never put them in `surface_type`, `mood`, or any\n  other dimension. If an image is off-topic, still tag every visual dimension\n  with its closest real value (or `other` + a label) AND set `relevance` to the\n  triage value.\n- **Every `other` needs its `other_values` label.** A bare `other` with no label\n  will be rejected.\n- `subtype` is required whenever `surface_type` is not `other`, chosen from that surface's row; a record without it is rejected.\n- **Prose fields are concrete and non-stock.** Do not open `summary`, `key_takeaway`, or `reuse_notes` with `\"A quiet\"`, `\"A calm\"`, `\"A dark\"`, `\"A stark\"`, `\"A restrained\"`, or `\"A polished\"`; ban the generic `A <adjective> <noun>` opener generally, and start with the subject or visible device instead.\n- Every sentence in `summary`, `key_takeaway`, and `reuse_notes` names one concrete referent visible in the image. Keep `summary` to 25 words or fewer; make `key_takeaway` imperative and transferable; make `reuse_notes` name the situation with `Useful for ...` and state what **not** to copy literally.\n\n## Output shape\n\n```json\n{\n  \"evidence\": [\"dark field with a blue aurora\", \"large white headline\", \"soft glow behind the type\", \"sparse centered composition\"],\n  \"search_terms\": [\"landing page\", \"hero\", \"aurora\", \"blue glow\", \"headline\", \"industrial\", \"product launch\"],\n  \"visible_text\": \"Designing artifacts that feel alive.\",\n  \"ambiguous\": [\"dimensionality\"],\n  \"surface_type\": \"landing_web\",\n  \"subtype\": \"hero\",\n  \"elements\": [\"hero\", \"headline_display\"],\n  \"palette\": \"dark_neutral\",\n  \"accent_hue\": \"electric_blue\",\n  \"type_treatment\": \"oversized_grotesk\",\n  \"layout\": \"centered_minimal\",\n  \"dimensionality\": \"gradient_mesh_glow\",\n  \"density\": \"sparse\",\n  \"mood\": \"premium_industrial\",\n  \"motifs\": [\"particle_field\", \"big_numerals\"],\n  \"notes\": \"Dark hero with a glowing blue aurora behind oversized headline.\",\n  \"summary\": \"The electric-blue aurora turns the landing hero into a luminous industrial signal.\",\n  \"key_takeaway\": \"Use one saturated atmospheric field to give the headline a clear visual identity.\",\n  \"reuse_notes\": \"Useful for a product-launch hero; do not copy the aurora, headline, or colour literally.\",\n  \"relevance\": \"design_relevant\",\n  \"other_values\": {}\n}\n```\n\n---\n\n## If you are tagging a video clip\n\nA batch entry with `\"media_kind\": \"video\"` is a motion clip, not a still. You\nreceive **two** images \u2014 Read both:\n\n- **the poster frame** (`image_path`) \u2014 a clean single frame. Tag the **eight\n  single-select dimensions + `motifs` + `relevance`** from this, exactly as above.\n  Palette, density, type, etc. describe the artifact, so read them off the clean\n  poster, never the tiled strip.\n- **the frame-strip montage** (`montage_path`) \u2014 N frames sampled across the clip,\n  tiled left-to-right, top-to-bottom (time flows across the grid). Read the\n  **motion facets** from how the frames change across the strip.\n\nThen emit the same record **plus** `\"media_kind\": \"video\"` and these motion fields.\n\n### Motion single-select facets (video only \u2014 exactly one value each)\n\n- **motion_pacing** \u2014 the tempo of change across the strip:\n  `snappy`, `measured`, `languid`, `frenetic`, `static_with_accents`, `other`\n- **motion_easing** \u2014 the character of movement (infer from how things enter/settle):\n  `mechanical_linear`, `smooth_eased`, `springy_overshoot`, `sharp_cut`, `other`\n- **motion_transition** \u2014 the dominant way one state becomes the next:\n  `hard_cut`, `fade_dissolve`, `slide_push`, `scale_zoom`, `mask_reveal`,\n  `morph_shapeshift`, `in_place_update`, `continuous_motion`, `other`.\n  Two of these cover motion with **no discrete cut** \u2014 reach for them before\n  `other`: use `in_place_update` when the frame changes without a scene change\n  (content refreshes, text types in, values update, a panel toggles \u2014 the usual\n  transition of `functional_ui_feedback`); use `continuous_motion` when the frame\n  is in ongoing motion with no distinct transition (camera orbit/pan, object\n  rotation, ambient drift, timelapse accumulation \u2014 common on ambient loops and\n  hero spectacles).\n- **motion_role** \u2014 what the motion is *for*:\n  `functional_ui_feedback` (UI responding to interaction), `narrative_demo`\n  (walking through a product/screens), `ambient_loop` (decorative, looping),\n  `hero_spectacle` (a showpiece animation), `other`\n\n### Motion multi-tag (video only \u2014 zero or more, or `none`)\n\n- **motion_devices** \u2014 recurring motion techniques on display:\n  `parallax_depth`, `camera_orbit_3d`, `kinetic_typography`, `seamless_loop`,\n  `build_on_reveal`, `morph_transform`, `particle_motion`, `scroll_driven`,\n  `other`, `none`\n\nThe `other` rule is the same: a motion facet or device of `other` **MUST** carry\nan `other_values` entry keyed by the facet name (e.g.\n`\"other_values\": {\"motion_easing\": \"anticipation then hard snap\"}`). The advisory\ncaption may include `motion: <duration>s, <fps>fps, <N> scene cuts` \u2014 context only,\nnot authoritative. A high scene-cut count hints at fast cutting, but trust the\nmontage over the number.\n\n### Video output shape\n\n```json\n{\n  \"evidence\": [\"near-black dashboard canvas\", \"medium sans-serif labels\", \"slight card elevation\", \"many panels and controls\"],\n  \"search_terms\": [\"deployment dashboard\", \"command center\", \"execution trace\", \"panels\", \"controls\", \"product walkthrough\", \"operational data\"],\n  \"visible_text\": \"Deployment dashboard\",\n  \"ambiguous\": [],\n  \"surface_type\": \"dashboard_saas\",\n  \"subtype\": \"overview\",\n  \"elements\": [\"sidebar\", \"stat_counter\", \"chart\"],\n  \"palette\": \"dark_neutral\",\n  \"accent_hue\": \"electric_blue\",\n  \"type_treatment\": \"refined_sans\",\n  \"layout\": \"dense_functional\",\n  \"dimensionality\": \"subtle_depth_shadow\",\n  \"density\": \"medium\",\n  \"mood\": \"clinical_technical\",\n  \"motifs\": [\"monoline_icons\"],\n  \"notes\": \"Deployment dashboard walkthrough cutting between config screens.\",\n  \"summary\": \"Sliding panels keep the deployment dashboard's operational data legible during a measured command-center tour.\",\n  \"key_takeaway\": \"Use restrained panel transitions to preserve the dashboard's spatial orientation.\",\n  \"reuse_notes\": \"Useful for a product walkthrough; do not copy the panel choreography or labels literally.\",\n  \"relevance\": \"design_relevant\",\n  \"media_kind\": \"video\",\n  \"motion_pacing\": \"measured\",\n  \"motion_easing\": \"smooth_eased\",\n  \"motion_transition\": \"slide_push\",\n  \"motion_role\": \"narrative_demo\",\n  \"motion_devices\": [\"build_on_reveal\"],\n  \"other_values\": {}\n}\n```\n\n**Validate on a ~10-clip trial first** (keepers + rejects, fast-cut + ambient-loop,\nlight + dark) before the full run \u2014 the cheapest place to catch a bad motion enum\nor a mis-framed montage instruction.\n\n## Corpus conventions that override your instincts\n\n- relevance=wrong_format requires ACTUAL recording artifacts: a facecam/webcam bubble, video playback controls, or a scrubber. Browser or OS chrome alone does NOT make something wrong_format.\n- Terminal/CLI screenshots (neofetch, htop, TUIs, styled shells) are a design genre in this corpus \u2014 never wrong_format, and usually design_relevant.\n- A screenshot of a designed web page is design_relevant even when its content is a grid of other designs (portfolio and gallery pages count).\n- A clean but content-free screen (empty states of well-known products, blank home screens) with no notable design treatment is relevance=low_quality_or_dupe.\n- For palette, ordinary interface colour on a neutral base stays neutral: links, primary buttons, status chips, or chart series on a light UI are `light_neutral`, and the same local-signal treatment on a dark UI is `dark_neutral`; reserve `mono_plus_accent` for a near-monochrome composition where one saturated hue carries the composition or identity, such as a large fill, repeated structural wiring, or a defining mark. If a light or dark UI has only small accents and the boundary is unclear, choose the neutral base.\n- motifs are RARE: prefer [\"none\"] unless the motif is a deliberate, prominent design device. Ordinary UI icons are NOT monoline_icons; ordinary charts are NOT schematic_linework.\n- If ANY selected enum value is \"other\" (including a motif or motion facet), other_values MUST contain a non-empty explanation under that exact field name.\n\n# Stage-2 fields, in the same pass\n\nThis image is a new arrival, so its relevance is undecided. Honest relevance is\nrequired: do not assume acceptance. Fill the Stage-2 fields below (`elements`,\n`subtype`, `summary`, `key_takeaway`, and `reuse_notes`) on every record because\ntriage happens downstream. Tag it as usual, and do the Stage-2 reading in the same\npass so the prose is grounded in the image you just inspected.\n\n## Stage-2 fields\n\n- `elements`: **at most three** visible interface or composition parts, using the\n  controlled values in the schema. This field is a retrieval filter, not an\n  inventory: name only the parts someone would search for to find *this* reference.\n  A record that lists six elements matches nearly every other record and is\n  therefore useless as a filter. Skip parts that are present but incidental \u2014 a\n  page almost always has a button and a nav menu, so those earn a slot only when\n  they are the point of the reference. Choose `none` when no listed element is\n  materially present.\n- `subtype`: the artifact's role within the `surface_type` you chose, not its\n  visual style. **Required** for every `surface_type` except `other`, which has no\n  subtypes and must omit the field. Decide `surface_type` first, then read the row\n  for that exact surface below and choose only from it. The schema lists every\n  subtype of every surface at once, so it cannot check the pairing for you: a\n  value borrowed from another surface's row, or a missing value, fails validation\n  and the record is discarded. Measured on a 100-record run: these were the only\n  two failures, one of each kind.\n- `summary`: a short, evocative register or metaphor for how the design feels and\n  behaves. It must add synthesis rather than paraphrase `notes` or inventory pixels.\n- `key_takeaway`: the transferable design lesson, in one crisp sentence.\n- `reuse_notes`: where this reference is especially useful, and what should be\n  borrowed without copying it literally.\n\n## Allowed subtype by surface_type\n\n- `3d_design_tool_ui`: canvas_editor, panel_plugin, node_graph, viewport_render\n- `brand_editorial`: guidelines_page, type_specimen, logo_identity, editorial_layout, case_study\n- `component_study`: control, card, chart_widget, nav_pattern, form_pattern, micro_interaction\n- `dashboard_saas`: overview, detail_view, table_view, analytics, settings\n- `data_viz`: chart_study, viz_dashboard, map_geo, network_flow, generative_abstract\n- `educational_explainer`: concept_diagram, comparison, playground_demo, annotated_screenshot, title_card\n- `landing_web`: full_page, hero, features, pricing, footer, cta, testimonials, nav, about\n- `marketing_graphic`: launch_announcement, product_showcase, typographic_statement, abstract_visual, social_card\n- `mobile_app_ui`: home_feed, detail_screen, tracker_dashboard, chat_assistant, control_overlay\n- `other`: no subtype \u2014 omit the field entirely.\n\nIf `elements` contains `other`, add a concise `other_values.elements` explanation.",
+  "record_schemas": {
+    "still": {
+      "additionalProperties": false,
+      "properties": {
+        "accent_hue": {
+          "enum": [
+            "amber_gold",
+            "electric_blue",
+            "hot_pink_magenta",
+            "olive_green",
+            "red",
+            "teal_cyan",
+            "purple_violet",
+            "none",
+            "other"
+          ],
+          "type": "string"
+        },
+        "ambiguous": {
+          "items": {
+            "enum": [
+              "surface_type",
+              "palette",
+              "accent_hue",
+              "type_treatment",
+              "layout",
+              "dimensionality",
+              "density",
+              "mood",
+              "relevance"
+            ],
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "density": {
+          "enum": [
+            "sparse",
+            "medium",
+            "dense"
+          ],
+          "type": "string"
+        },
+        "dimensionality": {
+          "enum": [
+            "flat",
+            "subtle_depth_shadow",
+            "3d_render",
+            "glass_chrome_iridescent",
+            "photographic",
+            "gradient_mesh_glow",
+            "other"
+          ],
+          "type": "string"
+        },
+        "elements": {
+          "items": {
+            "enum": [
+              "sidebar",
+              "nav_menu",
+              "hero",
+              "chart",
+              "table",
+              "card",
+              "button",
+              "form_input",
+              "badge_pill",
+              "avatar",
+              "icon_set",
+              "stat_counter",
+              "pricing_card",
+              "accordion_tabs",
+              "toggle_switch",
+              "dropdown",
+              "timeline",
+              "map",
+              "quote_testimonial",
+              "device_mockup",
+              "product_screenshot",
+              "headline_display",
+              "footer",
+              "poster_composition",
+              "diagram",
+              "other",
+              "none"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 2,
+          "type": "array"
+        },
+        "key_takeaway": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "layout": {
+          "enum": [
+            "editorial_grid",
+            "card_based",
+            "dense_functional",
+            "centered_minimal",
+            "asymmetric_layered",
+            "annotated_breakdown",
+            "other"
+          ],
+          "type": "string"
+        },
+        "media_kind": {
+          "enum": [
+            "still",
+            "video"
+          ],
+          "type": "string"
+        },
+        "mood": {
+          "enum": [
+            "premium_industrial",
+            "terminal_hacker",
+            "ultra_minimal",
+            "playful_friendly",
+            "warm_human",
+            "clinical_technical",
+            "editorial_serious",
+            "other"
+          ],
+          "type": "string"
+        },
+        "motifs": {
+          "items": {
+            "enum": [
+              "crop_marks_registration",
+              "dot_grid",
+              "annotation_leaders",
+              "monoline_icons",
+              "big_numerals",
+              "schematic_linework",
+              "particle_field",
+              "wireframe_mesh",
+              "other",
+              "none"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "other_values": {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "palette": {
+          "enum": [
+            "mono_plus_accent",
+            "dark_neutral",
+            "light_neutral",
+            "pastel",
+            "duotone",
+            "full_color",
+            "grayscale",
+            "other"
+          ],
+          "type": "string"
+        },
+        "relevance": {
+          "enum": [
+            "design_relevant",
+            "off_topic",
+            "wrong_format",
+            "low_quality_or_dupe"
+          ],
+          "type": "string"
+        },
+        "reuse_notes": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "search_terms": {
+          "items": {
+            "minLength": 1,
+            "pattern": "^[^A-Z\\n]+$",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 6,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "subtype": {
+          "enum": [
+            "about",
+            "abstract_visual",
+            "analytics",
+            "annotated_screenshot",
+            "canvas_editor",
+            "card",
+            "case_study",
+            "chart_study",
+            "chart_widget",
+            "chat_assistant",
+            "comparison",
+            "concept_diagram",
+            "control",
+            "control_overlay",
+            "cta",
+            "detail_screen",
+            "detail_view",
+            "editorial_layout",
+            "features",
+            "footer",
+            "form_pattern",
+            "full_page",
+            "generative_abstract",
+            "guidelines_page",
+            "hero",
+            "home_feed",
+            "launch_announcement",
+            "logo_identity",
+            "map_geo",
+            "micro_interaction",
+            "nav",
+            "nav_pattern",
+            "network_flow",
+            "node_graph",
+            "overview",
+            "panel_plugin",
+            "playground_demo",
+            "pricing",
+            "product_showcase",
+            "settings",
+            "social_card",
+            "table_view",
+            "testimonials",
+            "title_card",
+            "tracker_dashboard",
+            "type_specimen",
+            "typographic_statement",
+            "viewport_render",
+            "viz_dashboard"
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "surface_type": {
+          "enum": [
+            "dashboard_saas",
+            "brand_editorial",
+            "landing_web",
+            "mobile_app_ui",
+            "3d_design_tool_ui",
+            "component_study",
+            "data_viz",
+            "marketing_graphic",
+            "educational_explainer",
+            "other"
+          ],
+          "type": "string"
+        },
+        "type_treatment": {
+          "enum": [
+            "oversized_grotesk",
+            "refined_sans",
+            "serif_editorial",
+            "mono_terminal",
+            "mixed_display",
+            "minimal_type",
+            "other"
+          ],
+          "type": "string"
+        },
+        "visible_text": {
+          "maxLength": 120,
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence",
+        "search_terms",
+        "visible_text",
+        "ambiguous",
+        "surface_type",
+        "palette",
+        "accent_hue",
+        "type_treatment",
+        "layout",
+        "dimensionality",
+        "density",
+        "mood",
+        "motifs",
+        "notes",
+        "relevance",
+        "elements",
+        "summary",
+        "key_takeaway",
+        "reuse_notes"
+      ],
+      "type": "object"
+    },
+    "video": {
+      "additionalProperties": false,
+      "properties": {
+        "accent_hue": {
+          "enum": [
+            "amber_gold",
+            "electric_blue",
+            "hot_pink_magenta",
+            "olive_green",
+            "red",
+            "teal_cyan",
+            "purple_violet",
+            "none",
+            "other"
+          ],
+          "type": "string"
+        },
+        "ambiguous": {
+          "items": {
+            "enum": [
+              "surface_type",
+              "palette",
+              "accent_hue",
+              "type_treatment",
+              "layout",
+              "dimensionality",
+              "density",
+              "mood",
+              "relevance"
+            ],
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "density": {
+          "enum": [
+            "sparse",
+            "medium",
+            "dense"
+          ],
+          "type": "string"
+        },
+        "dimensionality": {
+          "enum": [
+            "flat",
+            "subtle_depth_shadow",
+            "3d_render",
+            "glass_chrome_iridescent",
+            "photographic",
+            "gradient_mesh_glow",
+            "other"
+          ],
+          "type": "string"
+        },
+        "elements": {
+          "items": {
+            "enum": [
+              "sidebar",
+              "nav_menu",
+              "hero",
+              "chart",
+              "table",
+              "card",
+              "button",
+              "form_input",
+              "badge_pill",
+              "avatar",
+              "icon_set",
+              "stat_counter",
+              "pricing_card",
+              "accordion_tabs",
+              "toggle_switch",
+              "dropdown",
+              "timeline",
+              "map",
+              "quote_testimonial",
+              "device_mockup",
+              "product_screenshot",
+              "headline_display",
+              "footer",
+              "poster_composition",
+              "diagram",
+              "other",
+              "none"
+            ],
+            "type": "string"
+          },
+          "maxItems": 3,
+          "type": "array"
+        },
+        "evidence": {
+          "items": {
+            "maxLength": 160,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 4,
+          "minItems": 2,
+          "type": "array"
+        },
+        "key_takeaway": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "layout": {
+          "enum": [
+            "editorial_grid",
+            "card_based",
+            "dense_functional",
+            "centered_minimal",
+            "asymmetric_layered",
+            "annotated_breakdown",
+            "other"
+          ],
+          "type": "string"
+        },
+        "media_kind": {
+          "const": "video"
+        },
+        "mood": {
+          "enum": [
+            "premium_industrial",
+            "terminal_hacker",
+            "ultra_minimal",
+            "playful_friendly",
+            "warm_human",
+            "clinical_technical",
+            "editorial_serious",
+            "other"
+          ],
+          "type": "string"
+        },
+        "motifs": {
+          "items": {
+            "enum": [
+              "crop_marks_registration",
+              "dot_grid",
+              "annotation_leaders",
+              "monoline_icons",
+              "big_numerals",
+              "schematic_linework",
+              "particle_field",
+              "wireframe_mesh",
+              "other",
+              "none"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "motion_devices": {
+          "items": {
+            "enum": [
+              "parallax_depth",
+              "camera_orbit_3d",
+              "kinetic_typography",
+              "seamless_loop",
+              "build_on_reveal",
+              "morph_transform",
+              "particle_motion",
+              "scroll_driven",
+              "other",
+              "none"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "motion_easing": {
+          "enum": [
+            "mechanical_linear",
+            "smooth_eased",
+            "springy_overshoot",
+            "sharp_cut",
+            "other"
+          ],
+          "type": "string"
+        },
+        "motion_pacing": {
+          "enum": [
+            "snappy",
+            "measured",
+            "languid",
+            "frenetic",
+            "static_with_accents",
+            "other"
+          ],
+          "type": "string"
+        },
+        "motion_role": {
+          "enum": [
+            "functional_ui_feedback",
+            "narrative_demo",
+            "ambient_loop",
+            "hero_spectacle",
+            "other"
+          ],
+          "type": "string"
+        },
+        "motion_transition": {
+          "enum": [
+            "hard_cut",
+            "fade_dissolve",
+            "slide_push",
+            "scale_zoom",
+            "mask_reveal",
+            "morph_shapeshift",
+            "in_place_update",
+            "continuous_motion",
+            "other"
+          ],
+          "type": "string"
+        },
+        "notes": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "other_values": {
+          "additionalProperties": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "palette": {
+          "enum": [
+            "mono_plus_accent",
+            "dark_neutral",
+            "light_neutral",
+            "pastel",
+            "duotone",
+            "full_color",
+            "grayscale",
+            "other"
+          ],
+          "type": "string"
+        },
+        "relevance": {
+          "enum": [
+            "design_relevant",
+            "off_topic",
+            "wrong_format",
+            "low_quality_or_dupe"
+          ],
+          "type": "string"
+        },
+        "reuse_notes": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "search_terms": {
+          "items": {
+            "minLength": 1,
+            "pattern": "^[^A-Z\\n]+$",
+            "type": "string"
+          },
+          "maxItems": 10,
+          "minItems": 6,
+          "type": "array",
+          "uniqueItems": true
+        },
+        "subtype": {
+          "enum": [
+            "about",
+            "abstract_visual",
+            "analytics",
+            "annotated_screenshot",
+            "canvas_editor",
+            "card",
+            "case_study",
+            "chart_study",
+            "chart_widget",
+            "chat_assistant",
+            "comparison",
+            "concept_diagram",
+            "control",
+            "control_overlay",
+            "cta",
+            "detail_screen",
+            "detail_view",
+            "editorial_layout",
+            "features",
+            "footer",
+            "form_pattern",
+            "full_page",
+            "generative_abstract",
+            "guidelines_page",
+            "hero",
+            "home_feed",
+            "launch_announcement",
+            "logo_identity",
+            "map_geo",
+            "micro_interaction",
+            "nav",
+            "nav_pattern",
+            "network_flow",
+            "node_graph",
+            "overview",
+            "panel_plugin",
+            "playground_demo",
+            "pricing",
+            "product_showcase",
+            "settings",
+            "social_card",
+            "table_view",
+            "testimonials",
+            "title_card",
+            "tracker_dashboard",
+            "type_specimen",
+            "typographic_statement",
+            "viewport_render",
+            "viz_dashboard"
+          ],
+          "type": "string"
+        },
+        "summary": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "surface_type": {
+          "enum": [
+            "dashboard_saas",
+            "brand_editorial",
+            "landing_web",
+            "mobile_app_ui",
+            "3d_design_tool_ui",
+            "component_study",
+            "data_viz",
+            "marketing_graphic",
+            "educational_explainer",
+            "other"
+          ],
+          "type": "string"
+        },
+        "type_treatment": {
+          "enum": [
+            "oversized_grotesk",
+            "refined_sans",
+            "serif_editorial",
+            "mono_terminal",
+            "mixed_display",
+            "minimal_type",
+            "other"
+          ],
+          "type": "string"
+        },
+        "visible_text": {
+          "maxLength": 120,
+          "type": "string"
+        }
+      },
+      "required": [
+        "evidence",
+        "search_terms",
+        "visible_text",
+        "ambiguous",
+        "surface_type",
+        "palette",
+        "accent_hue",
+        "type_treatment",
+        "layout",
+        "dimensionality",
+        "density",
+        "mood",
+        "motifs",
+        "notes",
+        "relevance",
+        "motion_pacing",
+        "motion_easing",
+        "motion_transition",
+        "motion_role",
+        "motion_devices",
+        "media_kind",
+        "elements",
+        "summary",
+        "key_takeaway",
+        "reuse_notes"
+      ],
+      "type": "object"
+    }
+  },
+  "source": "mack-taste/taste/tag_schema.py",
+  "subtype_mapping_text": "- `3d_design_tool_ui`: canvas_editor, panel_plugin, node_graph, viewport_render\n- `brand_editorial`: guidelines_page, type_specimen, logo_identity, editorial_layout, case_study\n- `component_study`: control, card, chart_widget, nav_pattern, form_pattern, micro_interaction\n- `dashboard_saas`: overview, detail_view, table_view, analytics, settings\n- `data_viz`: chart_study, viz_dashboard, map_geo, network_flow, generative_abstract\n- `educational_explainer`: concept_diagram, comparison, playground_demo, annotated_screenshot, title_card\n- `landing_web`: full_page, hero, features, pricing, footer, cta, testimonials, nav, about\n- `marketing_graphic`: launch_announcement, product_showcase, typographic_statement, abstract_visual, social_card\n- `mobile_app_ui`: home_feed, detail_screen, tracker_dashboard, chat_assistant, control_overlay\n- `other`: no subtype \u2014 omit the field entirely.",
+  "vocabulary": {
+    "ambiguous_dimensions": [
+      "surface_type",
+      "palette",
+      "accent_hue",
+      "type_treatment",
+      "layout",
+      "dimensionality",
+      "density",
+      "mood",
+      "relevance"
+    ],
+    "dimensions": {
+      "accent_hue": [
+        "amber_gold",
+        "electric_blue",
+        "hot_pink_magenta",
+        "olive_green",
+        "red",
+        "teal_cyan",
+        "purple_violet",
+        "none",
+        "other"
+      ],
+      "density": [
+        "sparse",
+        "medium",
+        "dense"
+      ],
+      "dimensionality": [
+        "flat",
+        "subtle_depth_shadow",
+        "3d_render",
+        "glass_chrome_iridescent",
+        "photographic",
+        "gradient_mesh_glow",
+        "other"
+      ],
+      "layout": [
+        "editorial_grid",
+        "card_based",
+        "dense_functional",
+        "centered_minimal",
+        "asymmetric_layered",
+        "annotated_breakdown",
+        "other"
+      ],
+      "mood": [
+        "premium_industrial",
+        "terminal_hacker",
+        "ultra_minimal",
+        "playful_friendly",
+        "warm_human",
+        "clinical_technical",
+        "editorial_serious",
+        "other"
+      ],
+      "palette": [
+        "mono_plus_accent",
+        "dark_neutral",
+        "light_neutral",
+        "pastel",
+        "duotone",
+        "full_color",
+        "grayscale",
+        "other"
+      ],
+      "surface_type": [
+        "dashboard_saas",
+        "brand_editorial",
+        "landing_web",
+        "mobile_app_ui",
+        "3d_design_tool_ui",
+        "component_study",
+        "data_viz",
+        "marketing_graphic",
+        "educational_explainer",
+        "other"
+      ],
+      "type_treatment": [
+        "oversized_grotesk",
+        "refined_sans",
+        "serif_editorial",
+        "mono_terminal",
+        "mixed_display",
+        "minimal_type",
+        "other"
+      ]
+    },
+    "elements": [
+      "sidebar",
+      "nav_menu",
+      "hero",
+      "chart",
+      "table",
+      "card",
+      "button",
+      "form_input",
+      "badge_pill",
+      "avatar",
+      "icon_set",
+      "stat_counter",
+      "pricing_card",
+      "accordion_tabs",
+      "toggle_switch",
+      "dropdown",
+      "timeline",
+      "map",
+      "quote_testimonial",
+      "device_mockup",
+      "product_screenshot",
+      "headline_display",
+      "footer",
+      "poster_composition",
+      "diagram",
+      "other",
+      "none"
+    ],
+    "elements_max": 3,
+    "motifs": [
+      "crop_marks_registration",
+      "dot_grid",
+      "annotation_leaders",
+      "monoline_icons",
+      "big_numerals",
+      "schematic_linework",
+      "particle_field",
+      "wireframe_mesh",
+      "other",
+      "none"
+    ],
+    "motion_devices": [
+      "parallax_depth",
+      "camera_orbit_3d",
+      "kinetic_typography",
+      "seamless_loop",
+      "build_on_reveal",
+      "morph_transform",
+      "particle_motion",
+      "scroll_driven",
+      "other",
+      "none"
+    ],
+    "motion_dimensions": {
+      "motion_easing": [
+        "mechanical_linear",
+        "smooth_eased",
+        "springy_overshoot",
+        "sharp_cut",
+        "other"
+      ],
+      "motion_pacing": [
+        "snappy",
+        "measured",
+        "languid",
+        "frenetic",
+        "static_with_accents",
+        "other"
+      ],
+      "motion_role": [
+        "functional_ui_feedback",
+        "narrative_demo",
+        "ambient_loop",
+        "hero_spectacle",
+        "other"
+      ],
+      "motion_transition": [
+        "hard_cut",
+        "fade_dissolve",
+        "slide_push",
+        "scale_zoom",
+        "mask_reveal",
+        "morph_shapeshift",
+        "in_place_update",
+        "continuous_motion",
+        "other"
+      ]
+    },
+    "relevance": [
+      "design_relevant",
+      "off_topic",
+      "wrong_format",
+      "low_quality_or_dupe"
+    ],
+    "subtype_dimensions": {
+      "3d_design_tool_ui": [
+        "canvas_editor",
+        "panel_plugin",
+        "node_graph",
+        "viewport_render"
+      ],
+      "brand_editorial": [
+        "guidelines_page",
+        "type_specimen",
+        "logo_identity",
+        "editorial_layout",
+        "case_study"
+      ],
+      "component_study": [
+        "control",
+        "card",
+        "chart_widget",
+        "nav_pattern",
+        "form_pattern",
+        "micro_interaction"
+      ],
+      "dashboard_saas": [
+        "overview",
+        "detail_view",
+        "table_view",
+        "analytics",
+        "settings"
+      ],
+      "data_viz": [
+        "chart_study",
+        "viz_dashboard",
+        "map_geo",
+        "network_flow",
+        "generative_abstract"
+      ],
+      "educational_explainer": [
+        "concept_diagram",
+        "comparison",
+        "playground_demo",
+        "annotated_screenshot",
+        "title_card"
+      ],
+      "landing_web": [
+        "full_page",
+        "hero",
+        "features",
+        "pricing",
+        "footer",
+        "cta",
+        "testimonials",
+        "nav",
+        "about"
+      ],
+      "marketing_graphic": [
+        "launch_announcement",
+        "product_showcase",
+        "typographic_statement",
+        "abstract_visual",
+        "social_card"
+      ],
+      "mobile_app_ui": [
+        "home_feed",
+        "detail_screen",
+        "tracker_dashboard",
+        "chat_assistant",
+        "control_overlay"
+      ]
+    }
+  }
+}
