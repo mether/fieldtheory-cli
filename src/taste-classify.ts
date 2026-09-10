@@ -167,7 +167,7 @@ interface CandidateManifest {
 interface StorePort {
   upsertRows?: (rows: TasteRowInput[], options?: Record<string, unknown>) => Promise<unknown> | unknown;
   appendAttempt?: (assetKey: string, hashes: Record<string, string | null>) => Promise<void> | void;
-  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null) => Promise<void> | void;
+  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null) => Promise<void> | void;
   reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
   allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
   rows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
@@ -802,8 +802,12 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       summary.costUsd += costUsd;
       streak += 1;
       summary.failureStreak = streak;
+      const clippedDetail = detail.slice(0, 500);
+      const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
+      const outcome = `failed:${failureClass}`;
       attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
-      await Promise.resolve(store.appendResult?.(entry.assetKey, `failed:${failureClass}`, costUsd));
+      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail));
+      process.stderr.write(`  ✗ ${entry.assetKey} ${outcome}: ${lineDetail}\n`);
     };
     await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
       ...(vocabularyHash != null ? { vocabulary_sha256: vocabularyHash } : {}),

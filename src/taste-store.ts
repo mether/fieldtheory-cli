@@ -418,12 +418,15 @@ export function appendAttempt(
   fs.appendFileSync(filePath, `${JSON.stringify(line)}\n`, 'utf8');
 }
 
-export function appendResult(assetKey: string, outcome: string, costUsd?: number | null): void {
+export function appendResult(assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null): void {
   const line = {
     kind: 'result',
     asset_key: assetKey,
     outcome,
     cost_usd: costUsd,
+    ...(outcome.startsWith('failed:') || detail != null
+      ? { detail: String(detail ?? 'unknown failure').slice(0, 500) }
+      : {}),
     timestamp: new Date(configuredNow()).toISOString(),
   };
   const filePath = tasteAttemptsPath();

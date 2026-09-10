@@ -53,9 +53,11 @@ class FakeStore {
   failures = new Map<string, number>();
   unknown: string[] = [];
   costs: number[] = [];
+  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null }[] = [];
   async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
   appendAttempt(key: string): void { this.attempts.push(key); }
-  appendResult(key: string, outcome: string): void {
+  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null): void {
+    this.results.push({ key, outcome, costUsd, detail });
     if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
   }
   reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
@@ -255,6 +257,33 @@ test('invalid result writes no row and remains on the next worklist', async () =
   assert.equal(store.rows.length, 0);
   const second = buildWorklist(books as never, entries, { existingRows: store.rows });
   assert.equal(second.worklist.length, 1);
+});
+
+test('failed results retain clipped detail and print one stderr line', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  const writes: string[] = [];
+  const originalWrite = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array): boolean => {
+    writes.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    const detail = 'validation detail '.repeat(40);
+    const result = await runTasteClassify(optionsFor(books, entries, {
+      store,
+      engine: async () => ({ ok: false, failure: 'invalid', error: detail }),
+    }));
+    assert.equal(result.failed, 1);
+    assert.equal(store.results.length, 1);
+    assert.equal(store.results[0]?.outcome, 'failed:invalid');
+    assert.equal(store.results[0]?.detail?.length, 500);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0], `  ✗ tweet-b1-a failed:invalid: ${detail.slice(0, 500)}\n`);
+  } finally {
+    process.stderr.write = originalWrite;
+  }
 });
 
 test('three failures produce a skip proposal without writing the skip file', async () => {
