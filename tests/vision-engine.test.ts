@@ -8,6 +8,7 @@ import {
   LIMIT_MARKERS,
   SYSTEM_PROMPT,
   buildVisionArgv,
+  claudeArgv,
   runVisionCall,
   type VisionSpawn,
 } from '../src/vision-engine.js';
@@ -158,6 +159,22 @@ test('still argv carries exactly one image path and required system/schema argum
   assert.equal(built.argv.includes('--output-format'), true);
   assert.equal(built.argv.includes('json'), true);
   assert.equal(built.cwd, '/tmp/media');
+});
+
+test('claude argv strips the interactive environment for headless calls', () => {
+  const argv = claudeArgv('tag this image', '{}');
+  for (const flag of [
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    '--no-session-persistence',
+    '--exclude-dynamic-system-prompt-sections',
+    '--no-chrome',
+  ]) {
+    assert.equal(argv.includes(flag), true, `missing ${flag}`);
+  }
+  const mcpConfigIndex = argv.indexOf('--mcp-config');
+  assert.notEqual(mcpConfigIndex, -1);
+  assert.equal(argv[mcpConfigIndex + 1], '{"mcpServers":{}}');
 });
 
 test('video argv names poster and montage, and carries the video schema', () => {

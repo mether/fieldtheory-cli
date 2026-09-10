@@ -289,6 +289,17 @@ export function claudeArgv(
   ];
   if (model) argv.push('--model', model);
   if (effort) argv.push('--effort', effort);
+  // Measured headless tagging costs $0.28–$0.39 per still with the interactive environment.
+  // That environment adds about 64k cache-write + 47k cache-read tokens to each call.
+  // Lean flags reduce comparable calls to ~$0.02 while preserving OAuth login.
+  argv.push(
+    '--disable-slash-commands',
+    '--strict-mcp-config',
+    '--mcp-config', '{"mcpServers":{}}',
+    '--no-session-persistence',
+    '--exclude-dynamic-system-prompt-sections',
+    '--no-chrome',
+  );
   return argv;
 }
 
