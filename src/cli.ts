@@ -889,7 +889,12 @@ export function buildCli() {
       + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
       + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
     );
-    if (summary.costUsd > 0) process.stderr.write(`  Taste cost: $${summary.costUsd.toFixed(2)}\n`);
+    if (summary.costUsd > 0 || summary.inputTokens > 0 || summary.cachedInputTokens > 0 || summary.outputTokens > 0) {
+      process.stderr.write(
+        `  Taste cost: $${summary.costUsd.toFixed(2)} `
+        + `(tokens: ${summary.inputTokens} input / ${summary.cachedInputTokens} cached / ${summary.outputTokens} output)\n`,
+      );
+    }
     if (summary.stopDetail) process.stderr.write(`  Taste stop: ${summary.stopDetail}\n`);
     if (summary.exitCode !== 0) process.exitCode = summary.exitCode;
     return summary;

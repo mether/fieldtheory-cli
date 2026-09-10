@@ -333,8 +333,15 @@ export function ensureTasteSchema(db: Database): void {
     engine TEXT,
     model TEXT,
     cost_usd REAL,
-    tagged_at TEXT
+    tagged_at TEXT,
+    usage TEXT,
+    cost_source TEXT
   )`);
+
+  // Taste metadata is additive so existing indexes from before token accounting
+  // remain readable and are upgraded in place.
+  ensureColumn(db, 'bookmark_media_taste', 'usage', 'TEXT');
+  ensureColumn(db, 'bookmark_media_taste', 'cost_source', 'TEXT');
 
   // An empty database used by taste import may not have bookmarks yet.  The
   // external-content FTS table is created as soon as the content table exists.

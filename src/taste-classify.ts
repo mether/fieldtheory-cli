@@ -38,6 +38,7 @@ import {
   type VisionEngineName,
   type VisionFailureClass,
   type VisionMediaEntry,
+  type VisionUsage,
 } from './vision-engine.js';
 import type { ResolvedEngine } from './engine.js';
 import type { BookmarkMediaObject, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
@@ -167,7 +168,7 @@ interface CandidateManifest {
 interface StorePort {
   upsertRows?: (rows: TasteRowInput[], options?: Record<string, unknown>) => Promise<unknown> | unknown;
   appendAttempt?: (assetKey: string, hashes: Record<string, string | null>) => Promise<void> | void;
-  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null) => Promise<void> | void;
+  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: VisionUsage | null) => Promise<void> | void;
   reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
   allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
   rows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
@@ -238,6 +239,9 @@ export interface TasteClassifySummary {
   unknown: number;
   stopReason: 'complete' | 'circuit' | 'max_assets' | 'max_cost';
   costUsd: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
   skipProposals: TasteSkipEntry[];
   exitCode: 0 | 1;
   failureStreak: number;
@@ -606,6 +610,8 @@ interface NormalizedEngineResult {
   failure?: VisionFailureClass | string;
   error?: string;
   engine?: string;
+  usage?: VisionUsage;
+  costSource?: 'reported' | 'derived' | 'unknown' | string;
 }
 
 function normalizeEngineResult(value: unknown): NormalizedEngineResult {
@@ -615,7 +621,14 @@ function normalizeEngineResult(value: unknown): NormalizedEngineResult {
     const cost = Number(costRaw);
     const costUsd = Number.isFinite(cost) && cost >= 0 ? cost : 0;
     if ((object.ok === true || object.status === 'success') && object.record && typeof object.record === 'object' && !Array.isArray(object.record)) {
-      return { ok: true, record: object.record as JsonObject, costUsd, engine: valueString(object.engine) };
+      return {
+        ok: true,
+        record: object.record as JsonObject,
+        costUsd,
+        engine: valueString(object.engine),
+        usage: normalizeUsage(object.usage),
+        costSource: valueString(object.costSource ?? object.cost_source),
+      };
     }
     if (object.ok === false || object.status === 'failed' || object.failure || object.failureClass) {
       return {
@@ -624,14 +637,32 @@ function normalizeEngineResult(value: unknown): NormalizedEngineResult {
         failure: valueString(object.failure) ?? valueString(object.failureClass) ?? 'spawn',
         error: valueString(object.error) ?? 'vision call failed',
         engine: valueString(object.engine),
+        usage: normalizeUsage(object.usage),
+        costSource: valueString(object.costSource ?? object.cost_source),
       };
     }
     // An injected engine may return the bare record for convenience.
     if ('surface_type' in object || 'relevance' in object) {
-      return { ok: true, record: object as JsonObject, costUsd };
+      return { ok: true, record: object as JsonObject, costUsd, usage: normalizeUsage(object.usage), costSource: valueString(object.costSource ?? object.cost_source) };
     }
   }
   return { ok: false, costUsd: 0, failure: 'invalid', error: 'vision engine returned no record' };
+}
+
+function normalizeUsage(value: unknown): VisionUsage | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const object = value as Record<string, unknown>;
+  const number = (camel: string, snake: string): number => {
+    const parsed = Number(object[camel] ?? object[snake] ?? 0);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+  };
+  return {
+    inputTokens: number('inputTokens', 'input_tokens'),
+    cachedInputTokens: number('cachedInputTokens', 'cached_input_tokens'),
+    cacheWriteInputTokens: number('cacheWriteInputTokens', 'cache_write_input_tokens'),
+    outputTokens: number('outputTokens', 'output_tokens'),
+    reasoningOutputTokens: number('reasoningOutputTokens', 'reasoning_output_tokens'),
+  };
 }
 
 function engineRunnerOf(engine: TasteClassifyOptions['engine']): EngineRunner {
@@ -769,6 +800,9 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     unknown,
     stopReason: 'complete',
     costUsd: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
     skipProposals: [],
     exitCode: 0,
     failureStreak: 0,
@@ -797,16 +831,21 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       break;
     }
     processed += 1;
-    const fail = async (failureClass: string, detail: string, costUsd = 0): Promise<void> => {
+    const fail = async (failureClass: string, detail: string, costUsd = 0, usage?: VisionUsage): Promise<void> => {
       summary.failed += 1;
       summary.costUsd += costUsd;
+      if (usage) {
+        summary.inputTokens += usage.inputTokens;
+        summary.cachedInputTokens += usage.cachedInputTokens;
+        summary.outputTokens += usage.outputTokens;
+      }
       streak += 1;
       summary.failureStreak = streak;
       const clippedDetail = detail.slice(0, 500);
       const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
       const outcome = `failed:${failureClass}`;
       attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
-      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail));
+      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage));
       process.stderr.write(`  ✗ ${entry.assetKey} ${outcome}: ${lineDetail}\n`);
     };
     await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
@@ -852,14 +891,14 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       }));
       summary.costUsd += result.costUsd;
       if (!result.ok || !result.record) {
-        await fail(result.failure ?? 'spawn', result.error ?? 'vision call failed');
+        await fail(result.failure ?? 'spawn', result.error ?? 'vision call failed', 0, result.usage);
       } else {
         let record = result.record;
         if (isValidationCapable(contract)) {
           try {
             record = contract.validateRecord(record, entry.mediaKind);
           } catch (error) {
-            await fail('invalid', (error as Error).message, 0);
+            await fail('invalid', (error as Error).message, 0, result.usage);
             if (streak >= FAILURE_CIRCUIT) {
               summary.stopReason = 'circuit';
               summary.exitCode = 1;
@@ -871,7 +910,12 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
             continue;
           }
         }
-        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', result.costUsd));
+        if (result.usage) {
+          summary.inputTokens += result.usage.inputTokens;
+          summary.cachedInputTokens += result.usage.cachedInputTokens;
+          summary.outputTokens += result.usage.outputTokens;
+        }
+        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', result.costUsd, null, result.usage));
         const row: TasteRowInput = {
           asset_key: entry.assetKey,
           bookmark_id: entry.bookmarkId,
@@ -888,6 +932,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           engine: result.engine ?? (typeof options.engine === 'string' ? options.engine : 'claude'),
           model: options.model ?? null,
           cost_usd: result.costUsd,
+          usage: result.usage ?? null,
+          cost_source: result.costSource ?? null,
           tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
         };
         try {

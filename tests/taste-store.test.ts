@@ -62,6 +62,8 @@ function row(assetKey: string, bookmarkId = 'b1', value = 'dark_neutral') {
     engine: 'test',
     model: 'fixture',
     cost_usd: 0.01,
+    usage: { inputTokens: 12, cachedInputTokens: 3, cacheWriteInputTokens: 1, outputTokens: 4, reasoningOutputTokens: 2 },
+    cost_source: 'derived',
     tagged_at: '2026-01-02T00:00:00Z',
   };
 }
@@ -126,7 +128,12 @@ test('export then import reproduces every taste row', async () => {
     process.env.FT_DATA_DIR = targetDir;
     assert.equal(await importJsonl(exportPath), 2);
     const db = await openDb(twitterBookmarksIndexPath());
-    try { assert.equal(db.exec('SELECT COUNT(*) FROM bookmark_media_taste')[0].values[0][0], 2); }
+    try {
+      assert.equal(db.exec('SELECT COUNT(*) FROM bookmark_media_taste')[0].values[0][0], 2);
+      const metadata = db.exec('SELECT usage, cost_source FROM bookmark_media_taste WHERE asset_key = \'a1\'')[0].values[0];
+      assert.deepEqual(JSON.parse(String(metadata[0])), row('a1').usage);
+      assert.equal(metadata[1], 'derived');
+    }
     finally { db.close(); }
   } finally { await finish(saved); }
 });
@@ -190,4 +197,3 @@ test('export defaults to the data-dir path', async () => {
     assert.ok(fs.existsSync(tasteExportPath()));
   } finally { await finish(saved); }
 });
-

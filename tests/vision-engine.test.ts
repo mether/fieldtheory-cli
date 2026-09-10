@@ -9,6 +9,8 @@ import {
   SYSTEM_PROMPT,
   buildVisionArgv,
   claudeArgv,
+  deriveCodexCost,
+  extractVisionResult,
   runVisionCall,
   type VisionSpawn,
 } from '../src/vision-engine.js';
@@ -199,6 +201,51 @@ test('codex plain JSON output uses the same validation path', async () => {
   );
   assert.equal(result.ok, true);
   assert.equal(fake.calls[0]?.command, 'codex');
+});
+
+test('codex JSONL agent message and turn usage derive luna cost', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const output = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'codex-one-events.jsonl'), 'utf8');
+  const fake = stubSpawn(output);
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex', model: 'gpt-5.6-luna', spawnImpl: fake.spawn },
+  );
+  assert.equal(result.ok, true);
+  if (result.ok) {
+    assert.equal(result.costSource, 'derived');
+    assert.equal(result.costUsd, 0.00400276);
+    assert.deepEqual(result.usage, {
+      inputTokens: 22049,
+      cachedInputTokens: 5888,
+      cacheWriteInputTokens: 0,
+      outputTokens: 544,
+      reasoningOutputTokens: 313,
+    });
+  }
+  assert.equal(fake.calls[0]?.args.includes('--json'), true);
+});
+
+test('unknown codex model has zero cost and unknown source', () => {
+  const output = fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'codex-one-events.jsonl'), 'utf8');
+  const parsed = extractVisionResult(output, true, { engine: 'codex', model: 'future-model' });
+  assert.equal(parsed.costUsd, 0);
+  assert.equal(parsed.costSource, 'unknown');
+  assert.deepEqual(deriveCodexCost(parsed.usage, 'future-model'), { costUsd: 0, costSource: 'unknown' });
+});
+
+test('claude usage is passed through when reported', () => {
+  const parsed = extractVisionResult(JSON.stringify(resultEvent(stillRecord(), {
+    usage: { input_tokens: 10, cache_read_input_tokens: 3, cache_creation_input_tokens: 2, output_tokens: 4 },
+  })));
+  assert.deepEqual(parsed.usage, {
+    inputTokens: 10,
+    cachedInputTokens: 3,
+    cacheWriteInputTokens: 2,
+    outputTokens: 4,
+    reasoningOutputTokens: 0,
+  });
+  assert.equal(parsed.costSource, 'reported');
 });
 
 test('dry run returns argv without spawning', async () => {

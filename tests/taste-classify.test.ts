@@ -53,11 +53,11 @@ class FakeStore {
   failures = new Map<string, number>();
   unknown: string[] = [];
   costs: number[] = [];
-  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null }[] = [];
+  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown }[] = [];
   async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
   appendAttempt(key: string): void { this.attempts.push(key); }
-  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null): void {
-    this.results.push({ key, outcome, costUsd, detail });
+  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown): void {
+    this.results.push({ key, outcome, costUsd, detail, usage });
     if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
   }
   reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
@@ -204,6 +204,30 @@ test('max-cost ceiling stops cleanly when cumulative cost crosses it', async () 
   assert.equal(result.tagged, 2);
   assert.equal(result.stopReason, 'max_cost');
   assert.equal(result.exitCode, 0);
+});
+
+test('classify propagates provider usage and cost source to the row and attempts result', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  const usage = {
+    inputTokens: 22049,
+    cachedInputTokens: 5888,
+    cacheWriteInputTokens: 0,
+    outputTokens: 544,
+    reasoningOutputTokens: 313,
+  };
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => ({ ok: true, record: baseRecord(), costUsd: 0.00400276, costSource: 'derived', usage }),
+  }));
+  assert.equal(result.tagged, 1);
+  assert.deepEqual(result.inputTokens, 22049);
+  assert.deepEqual(result.cachedInputTokens, 5888);
+  assert.deepEqual(result.outputTokens, 544);
+  assert.deepEqual(store.rows[0]?.usage, usage);
+  assert.equal(store.rows[0]?.cost_source, 'derived');
+  assert.deepEqual(store.results[0]?.usage, usage);
 });
 
 test('committed skip list excludes a path and reports skipped count', () => {

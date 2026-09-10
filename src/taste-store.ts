@@ -4,6 +4,7 @@ import path from 'node:path';
 import { openDb, saveDb } from './db.js';
 import { ensureTasteSchema, rebuildTasteDerived } from './bookmarks-db.js';
 import { tasteAttemptsPath, tasteExportPath, twitterBookmarksIndexPath } from './paths.js';
+import type { VisionUsage } from './vision-engine.js';
 
 export interface TasteRow {
   asset_key: string;
@@ -22,6 +23,8 @@ export interface TasteRow {
   model: string | null;
   cost_usd: number | null;
   tagged_at: string | null;
+  usage: VisionUsage | null;
+  cost_source: string | null;
 }
 
 export type TasteRowInput = Partial<TasteRow> & Record<string, unknown>;
@@ -83,6 +86,24 @@ function numberValue(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function usageValue(value: unknown): VisionUsage | null {
+  if (value == null || value === '') return null;
+  let parsed: unknown = value;
+  if (typeof value === 'string') {
+    try { parsed = JSON.parse(value); } catch { return null; }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const object = parsed as Record<string, unknown>;
+  const read = (camel: string, snake: string): number => numberValue(object[camel] ?? object[snake]) ?? 0;
+  return {
+    inputTokens: read('inputTokens', 'input_tokens'),
+    cachedInputTokens: read('cachedInputTokens', 'cached_input_tokens'),
+    cacheWriteInputTokens: read('cacheWriteInputTokens', 'cache_write_input_tokens'),
+    outputTokens: read('outputTokens', 'output_tokens'),
+    reasoningOutputTokens: read('reasoningOutputTokens', 'reasoning_output_tokens'),
+  };
+}
+
 function pick(row: TasteRowInput, snake: string, camel: string): unknown {
   return row[snake] ?? row[camel];
 }
@@ -115,6 +136,8 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
     model: stringValue(input.model),
     cost_usd: numberValue(input.cost_usd ?? input.costUsd ?? input.costUSD),
     tagged_at: taggedAt,
+    usage: usageValue(input.usage),
+    cost_source: stringValue(input.cost_source ?? input.costSource),
   };
 }
 
@@ -212,7 +235,7 @@ function rowValues(row: TasteRow): Array<string | number | null> {
     row.asset_key, row.bookmark_id, row.tweet_id, row.source_url, row.local_path,
     row.media_kind, row.cover_of, row.pending_mp4, row.record_json,
     row.vocabulary_sha256, row.prompt_sha256, row.lineage, row.engine, row.model,
-    row.cost_usd, row.tagged_at,
+    row.cost_usd, row.tagged_at, row.usage ? JSON.stringify(row.usage) : null, row.cost_source,
   ];
 }
 
@@ -229,8 +252,8 @@ export async function upsertRows(rows: TasteRowInput[], options?: TasteStoreOpti
         `INSERT OR REPLACE INTO bookmark_media_taste
          (asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
           cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-          lineage, engine, model, cost_usd, tagged_at)
-         VALUES (${Array(16).fill('?').join(',')})`,
+          lineage, engine, model, cost_usd, tagged_at, usage, cost_source)
+         VALUES (${Array(18).fill('?').join(',')})`,
         rowValues(row),
       );
       if (row.bookmark_id) affected.add(row.bookmark_id);
@@ -271,7 +294,7 @@ export async function untaggedAssets(
     const rows = current.db.exec(
       `SELECT asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
               cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-              lineage, engine, model, cost_usd, tagged_at
+              lineage, engine, model, cost_usd, tagged_at, usage, cost_source
        FROM bookmark_media_taste
        WHERE (vocabulary_sha256 IS NULL OR vocabulary_sha256 <> ?) AND (lineage IS NULL OR lineage <> 'legacy')
        ORDER BY asset_key`,
@@ -296,7 +319,7 @@ export async function staleAssets(vocabularyHash: string): Promise<TasteRow[]> {
   const rows = current.db.exec(
     `SELECT asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
             cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-            lineage, engine, model, cost_usd, tagged_at
+            lineage, engine, model, cost_usd, tagged_at, usage, cost_source
      FROM bookmark_media_taste
      WHERE (vocabulary_sha256 IS NULL OR vocabulary_sha256 <> ?) AND (lineage IS NULL OR lineage <> 'legacy')
      ORDER BY asset_key`,
@@ -323,6 +346,8 @@ function mapTasteRows(values: unknown[][]): TasteRow[] {
     model: stringValue(row[13]),
     cost_usd: numberValue(row[14]),
     tagged_at: stringValue(row[15]),
+    usage: usageValue(row[16]),
+    cost_source: stringValue(row[17]),
   }));
 }
 
@@ -332,7 +357,7 @@ export async function exportJsonl(filePath = tasteExportPath()): Promise<number>
   const rows = current.db.exec(
     `SELECT asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
             cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-            lineage, engine, model, cost_usd, tagged_at
+            lineage, engine, model, cost_usd, tagged_at, usage, cost_source
      FROM bookmark_media_taste ORDER BY asset_key`,
   );
   const serialized = mapTasteRows(rows[0]?.values ?? []).map((row) => JSON.stringify(row)).join('\n');
@@ -367,8 +392,8 @@ export async function importJsonl(filePath = tasteExportPath()): Promise<number>
         `INSERT OR REPLACE INTO bookmark_media_taste
          (asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
           cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-          lineage, engine, model, cost_usd, tagged_at)
-         VALUES (${Array(16).fill('?').join(',')})`,
+          lineage, engine, model, cost_usd, tagged_at, usage, cost_source)
+         VALUES (${Array(18).fill('?').join(',')})`,
         rowValues(row),
       );
       if (row.bookmark_id) affected.add(row.bookmark_id);
@@ -418,14 +443,23 @@ export function appendAttempt(
   fs.appendFileSync(filePath, `${JSON.stringify(line)}\n`, 'utf8');
 }
 
-export function appendResult(assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null): void {
+export function appendResult(
+  assetKey: string,
+  outcome: string,
+  costUsd?: number | null,
+  detail?: string | null | VisionUsage,
+  usage?: VisionUsage | null,
+): void {
+  const detailValue = typeof detail === 'string' || detail == null ? detail : null;
+  const usageValueForLine = usage ?? (detail && typeof detail === 'object' ? detail : null);
   const line = {
     kind: 'result',
     asset_key: assetKey,
     outcome,
     cost_usd: costUsd,
-    ...(outcome.startsWith('failed:') || detail != null
-      ? { detail: String(detail ?? 'unknown failure').slice(0, 500) }
+    ...(usageValueForLine ? { usage: usageValueForLine } : {}),
+    ...(outcome.startsWith('failed:') || detailValue != null
+      ? { detail: String(detailValue ?? 'unknown failure').slice(0, 500) }
       : {}),
     timestamp: new Date(configuredNow()).toISOString(),
   };

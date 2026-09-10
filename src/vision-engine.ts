@@ -46,6 +46,15 @@ export const VISION_SYSTEM_PROMPT = SYSTEM_PROMPT;
 export type VisionEngineName = 'claude' | 'codex';
 export type VisionFailureClass = 'limit' | 'invalid' | 'refused' | 'timeout' | 'spawn';
 
+/** Provider-reported token usage for one vision call. */
+export interface VisionUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteInputTokens: number;
+  outputTokens: number;
+  reasoningOutputTokens: number;
+}
+
 /** The media fields accepted from the worklist and frame extractor. */
 export interface VisionMediaEntry {
   mediaKind?: MediaKind;
@@ -114,6 +123,8 @@ export interface VisionSuccess {
   record: JsonObject;
   costUsd: number;
   totalCostUsd: number;
+  usage?: VisionUsage;
+  costSource: 'reported' | 'derived' | 'unknown';
 }
 
 export interface VisionFailure {
@@ -127,6 +138,8 @@ export interface VisionFailure {
   error: string;
   costUsd: number;
   totalCostUsd: number;
+  usage?: VisionUsage;
+  costSource: 'reported' | 'derived' | 'unknown';
 }
 
 export type VisionResult = VisionSuccess | VisionFailure;
@@ -140,11 +153,25 @@ interface VisionPaths {
 interface ParsedEvent {
   record?: unknown;
   costUsd: number;
+  usage?: VisionUsage;
+  costSource: 'reported' | 'derived' | 'unknown';
   isError: boolean;
   subtype?: string;
   resultText: string;
   error?: string;
 }
+
+export interface VisionPrice {
+  input: number;
+  cached: number;
+  cacheWrite: number;
+  output: number;
+}
+
+/** Prices are USD per million tokens, keyed by model prefix. */
+export const CODEX_PRICES: Record<string, VisionPrice> = {
+  'gpt-5.6-luna': { input: 0.20, cached: 0.02, cacheWrite: 0.25, output: 1.20 },
+};
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -254,6 +281,7 @@ export function buildVisionArgv(
   prompt = `${SYSTEM_PROMPT}\n\n${prompt}\n\nYour output MUST conform to this JSON Schema (return JSON only):\n${schema}`;
   const argv = [
     'exec',
+    '--json',
     ...(model ? ['-m', model] : []),
     ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
     '--ephemeral',
@@ -325,32 +353,151 @@ function parseJsonEvents(stdout: string): unknown[] {
   }
 }
 
+function tokenNumber(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number(value ?? 0);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function usageFromRaw(raw: unknown, codex: boolean): VisionUsage | undefined {
+  if (!isObject(raw)) return undefined;
+  const usage: VisionUsage = {
+    inputTokens: tokenNumber(raw.input_tokens),
+    cachedInputTokens: tokenNumber(raw.cached_input_tokens ?? raw.cache_read_input_tokens),
+    cacheWriteInputTokens: tokenNumber(raw.cache_write_input_tokens ?? raw.cache_creation_input_tokens),
+    outputTokens: tokenNumber(raw.output_tokens),
+    reasoningOutputTokens: tokenNumber(raw.reasoning_output_tokens),
+  };
+  // A usage object with none of the known counters is not a reported usage
+  // record.  This keeps the field optional for older Claude responses.
+  if (!codex && !('input_tokens' in raw) && !('output_tokens' in raw)
+    && !('cache_read_input_tokens' in raw) && !('cache_creation_input_tokens' in raw)) return undefined;
+  if (codex && !('input_tokens' in raw) && !('output_tokens' in raw)
+    && !('cached_input_tokens' in raw) && !('cache_write_input_tokens' in raw)) return undefined;
+  return usage;
+}
+
+function codexPriceTable(): Record<string, VisionPrice> {
+  const table: Record<string, VisionPrice> = { ...CODEX_PRICES };
+  const raw = process.env.FT_TASTE_PRICE_JSON?.trim();
+  if (!raw) return table;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isObject(parsed)) return table;
+    for (const [model, value] of Object.entries(parsed)) {
+      if (!isObject(value)) continue;
+      const prices = {
+        input: Number(value.input),
+        cached: Number(value.cached),
+        cacheWrite: Number(value.cacheWrite),
+        output: Number(value.output),
+      };
+      if (Object.values(prices).every((price) => Number.isFinite(price) && price >= 0)) table[model] = prices;
+    }
+  } catch {
+    // Invalid environment overrides are ignored; an unknown model remains
+    // explicitly marked unknown below.
+  }
+  return table;
+}
+
+function priceForModel(model: string | undefined): VisionPrice | undefined {
+  if (!model) return undefined;
+  const table = codexPriceTable();
+  const key = Object.keys(table)
+    .filter((prefix) => model.startsWith(prefix))
+    .sort((a, b) => b.length - a.length)[0];
+  return key ? table[key] : undefined;
+}
+
+export function deriveCodexCost(usage: VisionUsage | undefined, model?: string): {
+  costUsd: number;
+  costSource: 'derived' | 'unknown';
+} {
+  const prices = priceForModel(model);
+  if (!prices || !usage) return { costUsd: 0, costSource: 'unknown' };
+  const uncachedInput = Math.max(0, usage.inputTokens - usage.cachedInputTokens);
+  const costUsd = (
+    uncachedInput * prices.input
+    + usage.cachedInputTokens * prices.cached
+    + usage.cacheWriteInputTokens * prices.cacheWrite
+    + usage.outputTokens * prices.output
+  ) / 1_000_000;
+  return { costUsd, costSource: 'derived' };
+}
+
+function parseAgentMessageRecord(events: unknown[]): unknown | undefined {
+  for (const event of [...events].reverse()) {
+    if (!isObject(event)) continue;
+    const item = event.item;
+    if (event.type === 'item.completed' && isObject(item) && item.type === 'agent_message') {
+      const text = typeof item.text === 'string' ? item.text : '';
+      try {
+        const parsed: unknown = JSON.parse(text.trim());
+        if (isObject(parsed)) return parsed;
+      } catch {
+        // Keep looking in case a later event carries a parseable last message.
+      }
+    }
+    // A few codex versions expose the -o/last-message payload directly.
+    if (event.type === 'last_message' || event.type === 'agent_message') {
+      const text = typeof event.text === 'string' ? event.text : '';
+      try {
+        const parsed: unknown = JSON.parse(text.trim());
+        if (isObject(parsed)) return parsed;
+      } catch {}
+    }
+  }
+  return undefined;
+}
+
 /** Pull structured output, cost, and provider status from a result event. */
-export function extractVisionResult(stdout: string, allowBareRecord = false): ParsedEvent {
+export function extractVisionResult(
+  stdout: string,
+  allowBareRecord = false,
+  options: { model?: string; engine?: VisionEngineName } | string = {},
+): ParsedEvent {
+  const parseOptions = typeof options === 'string' ? { model: options, engine: 'codex' as const } : options;
   const events = parseJsonEvents(stdout);
   const result = [...events].reverse().find((event) => isObject(event) && event.type === 'result');
   if (!result || !isObject(result)) {
+    if (parseOptions.engine === 'codex' || allowBareRecord) {
+      const usageEvent = [...events].reverse().find((event) => isObject(event) && event.type === 'turn.completed');
+      const usage = usageEvent && isObject(usageEvent) ? usageFromRaw(usageEvent.usage, true) : undefined;
+      const record = parseOptions.engine === 'codex' ? parseAgentMessageRecord(events) : undefined;
+      const bare = record ?? (allowBareRecord
+        ? [...events].reverse().find((event) => isObject(event) && !('type' in event))
+        : undefined);
+      if (bare && isObject(bare)) {
+        const derived = parseOptions.engine === 'codex' ? deriveCodexCost(usage, parseOptions.model) : { costUsd: 0, costSource: 'unknown' as const };
+        return { costUsd: derived.costUsd, costSource: derived.costSource, usage, isError: false, subtype: 'success', resultText: '', record: bare };
+      }
+      if (parseOptions.engine === 'codex' && usage) {
+        const derived = deriveCodexCost(usage, parseOptions.model);
+        return { costUsd: derived.costUsd, costSource: derived.costSource, usage, isError: false, subtype: 'success', resultText: '', error: 'CLI response carried no agent message' };
+      }
+    }
     if (allowBareRecord) {
       const bare = [...events].reverse().find((event) => isObject(event) && !('type' in event));
       if (bare && isObject(bare)) {
-        return { costUsd: 0, isError: false, subtype: 'success', resultText: '', record: bare };
+        return { costUsd: 0, costSource: 'unknown', isError: false, subtype: 'success', resultText: '', record: bare };
       }
     }
-    return { costUsd: 0, isError: false, resultText: '', error: 'CLI response carried no result event' };
+    return { costUsd: 0, costSource: parseOptions.engine === 'codex' ? 'unknown' : 'reported', isError: false, resultText: '', error: 'CLI response carried no result event' };
   }
   const rawCost = result.total_cost_usd;
   const parsedCost = typeof rawCost === 'number' ? rawCost : Number(rawCost ?? 0);
   const costUsd = Number.isFinite(parsedCost) ? parsedCost : 0;
+  const usage = usageFromRaw(result.usage, false);
   const resultText = typeof result.result === 'string' ? result.result : String(result.result ?? '');
   const isError = result.is_error === true;
   const subtype = typeof result.subtype === 'string' ? result.subtype : undefined;
   if (isError || (subtype && subtype !== 'success')) {
-    return { costUsd, isError, subtype, resultText, error: resultText || subtype || 'vision CLI returned an error' };
+    return { costUsd, costSource: 'reported', usage, isError, subtype, resultText, error: resultText || subtype || 'vision CLI returned an error' };
   }
   if (!('structured_output' in result) || !isObject(result.structured_output)) {
-    return { costUsd, isError, subtype, resultText, error: 'result event carried no structured_output' };
+    return { costUsd, costSource: 'reported', usage, isError, subtype, resultText, error: 'result event carried no structured_output' };
   }
-  return { costUsd, isError, subtype, resultText, record: result.structured_output };
+  return { costUsd, costSource: 'reported', usage, isError, subtype, resultText, record: result.structured_output };
 }
 
 /** Alias matching the Python runner's helper. */
@@ -375,6 +522,8 @@ function failure(
   mediaKind: MediaKind,
   error: string,
   costUsd = 0,
+  usage?: VisionUsage,
+  costSource: VisionFailure['costSource'] = engine.startsWith('claude') ? 'reported' : 'unknown',
 ): VisionFailure {
   return {
     ok: false,
@@ -386,6 +535,8 @@ function failure(
     error,
     costUsd,
     totalCostUsd: costUsd,
+    ...(usage ? { usage } : {}),
+    costSource,
   };
 }
 
@@ -498,19 +649,22 @@ export async function runVisionCall(
         finish(failure(hasLimitMarker(`${err}\n${out}`) ? 'limit' : (looksRefused(detail) ? 'refused' : 'spawn'), resolved.label, built.mediaKind, detail));
         return;
       }
-      const parsed = extractVisionResult(out, built.engine === 'codex');
+      const parsed = extractVisionResult(out, built.engine === 'codex', {
+        engine: built.engine,
+        ...(resolved.model ? { model: resolved.model } : {}),
+      });
       const combined = `${err}\n${parsed.resultText}\n${parsed.error ?? ''}`;
       if (hasLimitMarker(combined)) {
-        finish(failure('limit', resolved.label, built.mediaKind, stderrTail((parsed.error ?? err) || 'provider limit reached'), parsed.costUsd));
+        finish(failure('limit', resolved.label, built.mediaKind, stderrTail((parsed.error ?? err) || 'provider limit reached'), parsed.costUsd, parsed.usage, parsed.costSource));
         return;
       }
       if (parsed.isError || parsed.subtype !== 'success') {
         const kind = looksRefused(combined) || parsed.isError ? 'refused' : 'invalid';
-        finish(failure(kind, resolved.label, built.mediaKind, stderrTail((parsed.error ?? parsed.resultText) || 'vision call failed'), parsed.costUsd));
+        finish(failure(kind, resolved.label, built.mediaKind, stderrTail((parsed.error ?? parsed.resultText) || 'vision call failed'), parsed.costUsd, parsed.usage, parsed.costSource));
         return;
       }
       if (!parsed.record) {
-        finish(failure('invalid', resolved.label, built.mediaKind, stderrTail(parsed.error ?? 'CLI response carried no structured_output'), parsed.costUsd));
+        finish(failure('invalid', resolved.label, built.mediaKind, stderrTail(parsed.error ?? 'CLI response carried no structured_output'), parsed.costUsd, parsed.usage, parsed.costSource));
         return;
       }
       try {
@@ -523,9 +677,11 @@ export async function runVisionCall(
           record,
           costUsd: parsed.costUsd,
           totalCostUsd: parsed.costUsd,
+          ...(parsed.usage ? { usage: parsed.usage } : {}),
+          costSource: parsed.costSource,
         });
       } catch (error) {
-        finish(failure('invalid', resolved.label, built.mediaKind, stderrTail((error as Error).message), parsed.costUsd));
+        finish(failure('invalid', resolved.label, built.mediaKind, stderrTail((error as Error).message), parsed.costUsd, parsed.usage, parsed.costSource));
       }
     });
 
