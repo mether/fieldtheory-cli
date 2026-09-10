@@ -26,6 +26,7 @@ export interface TasteRow {
   usage: VisionUsage | null;
   cost_source: string | null;
   repair_attempts?: number | null;
+  repair_reason?: string | null;
 }
 
 export type TasteRowInput = Partial<TasteRow> & Record<string, unknown>;
@@ -92,6 +93,27 @@ function repairAttemptsValue(value: unknown): number | null {
   return parsed != null && Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
+function repairReasonValue(value: unknown): string | null {
+  if (value == null || value === '') return null;
+  return String(value).slice(0, 500);
+}
+
+function recordRepairMetadata(recordJson: string): { repairAttempts: number | null; repairReason: string | null } {
+  try {
+    const parsed = JSON.parse(recordJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { repairAttempts: null, repairReason: null };
+    }
+    const record = parsed as Record<string, unknown>;
+    return {
+      repairAttempts: repairAttemptsValue(record.repair_attempts),
+      repairReason: repairReasonValue(record.repair_reason),
+    };
+  } catch {
+    return { repairAttempts: null, repairReason: null };
+  }
+}
+
 function usageValue(value: unknown): VisionUsage | null {
   if (value == null || value === '') return null;
   let parsed: unknown = value;
@@ -124,27 +146,26 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
   else if (record && typeof record === 'object') recordJson = JSON.stringify(record);
   else throw new Error(`Taste row ${assetKey} is missing record_json.`);
 
-  let repairAttempts = repairAttemptsValue(input.repair_attempts ?? input.repairAttempts);
-  if (repairAttempts == null) {
-    try {
-      const parsed = JSON.parse(recordJson) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        repairAttempts = repairAttemptsValue((parsed as Record<string, unknown>).repair_attempts);
+  const metadata = recordRepairMetadata(recordJson);
+  let repairAttempts = repairAttemptsValue(input.repair_attempts ?? input.repairAttempts) ?? metadata.repairAttempts;
+  let repairReason = repairReasonValue(input.repair_reason ?? input.repairReason) ?? metadata.repairReason;
+  try {
+    const parsed = JSON.parse(recordJson) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const recordObject = parsed as Record<string, unknown>;
+      let changed = false;
+      if (repairAttempts != null && repairAttempts > 0 && recordObject.repair_attempts !== repairAttempts) {
+        recordObject.repair_attempts = repairAttempts;
+        changed = true;
       }
-    } catch {
-      // record_json validation is intentionally left to the existing import path.
-    }
-  }
-  if (repairAttempts != null && repairAttempts > 0) {
-    try {
-      const parsed = JSON.parse(recordJson) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        (parsed as Record<string, unknown>).repair_attempts = repairAttempts;
-        recordJson = JSON.stringify(parsed);
+      if (repairReason != null && recordObject.repair_reason !== repairReason) {
+        recordObject.repair_reason = repairReason;
+        changed = true;
       }
-    } catch {
-      // Preserve the caller's record_json when it is not parseable.
+      if (changed) recordJson = JSON.stringify(recordObject);
     }
+  } catch {
+    // Preserve the caller's record_json when it is not parseable.
   }
 
   const taggedAt = stringValue(pick(input, 'tagged_at', 'taggedAt')) ?? new Date(clock()).toISOString();
@@ -168,6 +189,7 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
     usage: usageValue(input.usage),
     cost_source: stringValue(input.cost_source ?? input.costSource),
     repair_attempts: repairAttempts,
+    repair_reason: repairReason,
   };
 }
 
@@ -359,36 +381,32 @@ export async function staleAssets(vocabularyHash: string): Promise<TasteRow[]> {
 }
 
 function mapTasteRows(values: unknown[][]): TasteRow[] {
-  return values.map((row) => ({
-    asset_key: String(row[0]),
-    bookmark_id: stringValue(row[1]),
-    tweet_id: stringValue(row[2]),
-    source_url: stringValue(row[3]),
-    local_path: stringValue(row[4]),
-    media_kind: stringValue(row[5]),
-    cover_of: stringValue(row[6]),
-    pending_mp4: numberValue(row[7]),
-    record_json: String(row[8] ?? ''),
-    vocabulary_sha256: stringValue(row[9]),
-    prompt_sha256: stringValue(row[10]),
-    lineage: stringValue(row[11]),
-    engine: stringValue(row[12]),
-    model: stringValue(row[13]),
-    cost_usd: numberValue(row[14]),
-    tagged_at: stringValue(row[15]),
-    usage: usageValue(row[16]),
-    cost_source: stringValue(row[17]),
-    repair_attempts: (() => {
-      try {
-        const parsed = JSON.parse(String(row[8] ?? '')) as unknown;
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-          ? repairAttemptsValue((parsed as Record<string, unknown>).repair_attempts)
-          : null;
-      } catch {
-        return null;
-      }
-    })(),
-  }));
+  return values.map((row) => {
+    const recordJson = String(row[8] ?? '');
+    const metadata = recordRepairMetadata(recordJson);
+    return {
+      asset_key: String(row[0]),
+      bookmark_id: stringValue(row[1]),
+      tweet_id: stringValue(row[2]),
+      source_url: stringValue(row[3]),
+      local_path: stringValue(row[4]),
+      media_kind: stringValue(row[5]),
+      cover_of: stringValue(row[6]),
+      pending_mp4: numberValue(row[7]),
+      record_json: recordJson,
+      vocabulary_sha256: stringValue(row[9]),
+      prompt_sha256: stringValue(row[10]),
+      lineage: stringValue(row[11]),
+      engine: stringValue(row[12]),
+      model: stringValue(row[13]),
+      cost_usd: numberValue(row[14]),
+      tagged_at: stringValue(row[15]),
+      usage: usageValue(row[16]),
+      cost_source: stringValue(row[17]),
+      repair_attempts: metadata.repairAttempts,
+      repair_reason: metadata.repairReason,
+    };
+  });
 }
 
 export async function exportJsonl(filePath = tasteExportPath()): Promise<number> {
@@ -490,6 +508,7 @@ export function appendResult(
   detail?: string | null | VisionUsage,
   usage?: VisionUsage | null,
   repairAttempts?: number,
+  repairReason?: string | null,
 ): void {
   const detailValue = typeof detail === 'string' || detail == null ? detail : null;
   const usageValueForLine = usage ?? (detail && typeof detail === 'object' ? detail : null);
@@ -503,6 +522,7 @@ export function appendResult(
       ? { detail: String(detailValue ?? 'unknown failure').slice(0, 500) }
       : {}),
     ...(repairAttempts && repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
+    ...(repairReason != null ? { repair_reason: repairReasonValue(repairReason) } : {}),
     timestamp: new Date(configuredNow()).toISOString(),
   };
   const filePath = tasteAttemptsPath();

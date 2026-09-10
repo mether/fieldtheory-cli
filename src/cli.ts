@@ -889,7 +889,8 @@ export function buildCli() {
     const counts = summary.worklistCounts;
     const suffix = summary.stopReason === 'complete' ? '' : `; stopped at ${summary.stopReason}`;
     process.stderr.write(
-      `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.skipped} skipped, `
+      `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.repaired} repaired, `
+      + `${summary.skipped} skipped, `
       + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
       + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
     );

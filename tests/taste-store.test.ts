@@ -142,16 +142,20 @@ test('repair metadata survives stored rows, exports, and result logs', async () 
   const saved = process.env.FT_DATA_DIR;
   const dir = await isolated();
   try {
-    await upsertRows([{ ...row('repaired'), repair_attempts: 1 }], { threshold: 1 });
+    const repairReason = 'first validation error';
+    await upsertRows([{ ...row('repaired'), repair_attempts: 1, repair_reason: repairReason }], { threshold: 1 });
     const exportPath = path.join(dir, 'repaired.jsonl');
     assert.equal(await exportJsonl(exportPath), 1);
     const exported = JSON.parse((await fs.promises.readFile(exportPath, 'utf8')).trim()) as Record<string, unknown>;
     assert.equal(exported.repair_attempts, 1);
+    assert.equal(exported.repair_reason, repairReason);
     assert.equal((JSON.parse(String(exported.record_json)) as Record<string, unknown>).repair_attempts, 1);
+    assert.equal((JSON.parse(String(exported.record_json)) as Record<string, unknown>).repair_reason, repairReason);
     appendAttempt('repaired', { vocabulary_sha256: 'v1', prompt_sha256: 'p1' });
-    appendResult('repaired', 'succeeded', 0.2, null, undefined, 1);
+    appendResult('repaired', 'succeeded', 0.2, null, undefined, 1, repairReason);
     const resultLine = fs.readFileSync(tasteAttemptsPath(), 'utf8').trim().split(/\r?\n/).at(-1);
     assert.equal(JSON.parse(String(resultLine)).repair_attempts, 1);
+    assert.equal(JSON.parse(String(resultLine)).repair_reason, repairReason);
   } finally { await finish(saved); }
 });
 

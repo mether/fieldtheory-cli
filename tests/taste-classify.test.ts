@@ -53,11 +53,11 @@ class FakeStore {
   failures = new Map<string, number>();
   unknown: string[] = [];
   costs: number[] = [];
-  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown; repairAttempts?: number }[] = [];
+  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown; repairAttempts?: number; repairReason?: string | null }[] = [];
   async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
   appendAttempt(key: string): void { this.attempts.push(key); }
-  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown, repairAttempts?: number): void {
-    this.results.push({ key, outcome, costUsd, detail, usage, repairAttempts });
+  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown, repairAttempts?: number, repairReason?: string | null): void {
+    this.results.push({ key, outcome, costUsd, detail, usage, repairAttempts, repairReason });
     if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
   }
   reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
@@ -262,6 +262,7 @@ test('invalid records get one repair retry and aggregate cost, usage, and metada
     },
   }));
   assert.equal(result.tagged, 1);
+  assert.equal(result.repaired, 1);
   assert.equal(calls, 2);
   assert.equal(result.costUsd, 0.3);
   assert.equal(result.inputTokens, 30);
@@ -272,6 +273,7 @@ test('invalid records get one repair retry and aggregate cost, usage, and metada
   assert.equal(store.results[0]?.outcome, 'succeeded');
   assert.equal(store.results[0]?.costUsd, 0.3);
   assert.equal(store.results[0]?.repairAttempts, 1);
+  assert.equal(store.results[0]?.repairReason, '$.surface_type is required');
   assert.deepEqual(store.results[0]?.usage, {
     inputTokens: 30,
     cachedInputTokens: 4,
@@ -280,7 +282,9 @@ test('invalid records get one repair retry and aggregate cost, usage, and metada
     reasoningOutputTokens: 8,
   });
   assert.equal(JSON.parse(String(store.rows[0]?.record_json)).repair_attempts, 1);
+  assert.equal(JSON.parse(String(store.rows[0]?.record_json)).repair_reason, '$.surface_type is required');
   assert.equal(store.rows[0]?.repair_attempts, 1);
+  assert.equal(store.rows[0]?.repair_reason, '$.surface_type is required');
 });
 
 test('a second invalid record stays failed:invalid with the second error', async () => {
@@ -301,6 +305,7 @@ test('a second invalid record stays failed:invalid with the second error', async
   assert.equal(store.results.length, 1);
   assert.equal(store.results[0]?.outcome, 'failed:invalid');
   assert.equal(store.results[0]?.detail, 'validation-2');
+  assert.equal(store.results[0]?.repairReason, 'validation-1');
   assert.equal(store.results[0]?.costUsd, 0.3);
   assert.equal(store.results[0]?.repairAttempts, 1);
 });

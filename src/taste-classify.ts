@@ -172,7 +172,15 @@ interface CandidateManifest {
 interface StorePort {
   upsertRows?: (rows: TasteRowInput[], options?: Record<string, unknown>) => Promise<unknown> | unknown;
   appendAttempt?: (assetKey: string, hashes: Record<string, string | null>) => Promise<void> | void;
-  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: VisionUsage | null, repairAttempts?: number) => Promise<void> | void;
+  appendResult?: (
+    assetKey: string,
+    outcome: string,
+    costUsd?: number | null,
+    detail?: string | null,
+    usage?: VisionUsage | null,
+    repairAttempts?: number,
+    repairReason?: string | null,
+  ) => Promise<void> | void;
   reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
   allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
   rows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
@@ -240,6 +248,7 @@ export interface TasteContractLike {
 export interface TasteClassifySummary {
   tagged: number;
   failed: number;
+  repaired: number;
   skipped: number;
   stale: number;
   unknown: number;
@@ -868,6 +877,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   const summary: TasteClassifySummary = {
     tagged: 0,
     failed: 0,
+    repaired: 0,
     skipped: built.skipped,
     stale: built.stale,
     unknown,
@@ -914,6 +924,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       usage?: VisionUsage,
       repairAttempts = 0,
       statsAlreadyCounted = false,
+      repairReason?: string,
     ): Promise<void> => {
       summary.failed += 1;
       if (!statsAlreadyCounted) summary.costUsd = Number((summary.costUsd + costUsd).toFixed(12));
@@ -928,7 +939,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
       const outcome = `failed:${failureClass}`;
       attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
-      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage, repairAttempts));
+      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage, repairAttempts, repairReason));
       process.stderr.write(`  ✗ ${entry.assetKey} ${outcome}: ${lineDetail}\n`);
     };
     await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
@@ -975,6 +986,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       let result: NormalizedEngineResult = { ok: false, costUsd: 0, failure: 'invalid', error: 'vision call failed' };
       let record: JsonObject | undefined;
       let validationError: string | undefined;
+      let repairReason: string | undefined;
       let repairAttempts = 0;
       let totalCostUsd = 0;
       const totalUsage = emptyUsage();
@@ -992,6 +1004,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           if (result.failure === 'invalid' && repairEnabled(options) && repairAttempts === 0) {
             repairAttempts = 1;
             validationError = result.error ?? 'vision call returned an invalid record';
+            repairReason = validationError;
             continue;
           }
           break;
@@ -1005,6 +1018,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
             if (repairEnabled(options) && repairAttempts === 0) {
               repairAttempts = 1;
               validationError = (error as Error).message;
+              repairReason = validationError;
               continue;
             }
             result = {
@@ -1034,12 +1048,24 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           usage,
           repairAttempts,
           true,
+          repairReason,
         );
       } else {
+        const storedRepairReason = repairAttempts > 0
+          ? (repairReason ?? 'unknown validation failure').slice(0, 500)
+          : undefined;
         const storedRecord = repairAttempts > 0
-          ? { ...record, repair_attempts: repairAttempts }
+          ? { ...record, repair_attempts: repairAttempts, repair_reason: storedRepairReason }
           : record;
-        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', totalCostUsd, null, usage, repairAttempts));
+        await Promise.resolve(store.appendResult?.(
+          entry.assetKey,
+          'succeeded',
+          totalCostUsd,
+          null,
+          usage,
+          repairAttempts,
+          storedRepairReason,
+        ));
         const row: TasteRowInput = {
           asset_key: entry.assetKey,
           bookmark_id: entry.bookmarkId,
@@ -1059,6 +1085,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           usage: usage ?? null,
           cost_source: result.costSource ?? null,
           ...(repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
+          ...(storedRepairReason ? { repair_reason: storedRepairReason } : {}),
           tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
         };
         try {
@@ -1077,6 +1104,11 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
             break;
           }
           continue;
+        }
+        if (repairAttempts > 0) {
+          summary.repaired += 1;
+          const lineDetail = (storedRepairReason ?? 'unknown validation failure').replace(/\s+/g, ' ').trim();
+          process.stderr.write(`  ↻ ${entry.assetKey} repaired: ${lineDetail}\n`);
         }
         summary.tagged += 1;
         streak = 0;
