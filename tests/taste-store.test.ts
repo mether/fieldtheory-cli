@@ -138,6 +138,40 @@ test('export then import reproduces every taste row', async () => {
   } finally { await finish(saved); }
 });
 
+test('stored and exported records omit null object properties', async () => {
+  const saved = process.env.FT_DATA_DIR;
+  const dir = await isolated();
+  try {
+    await upsertRows([{
+      ...row('null-fields'),
+      record_json: JSON.stringify({
+        surface_type: 'other',
+        subtype: null,
+        nested: { keep: 'value', drop: null },
+        array: [null, { drop: null, keep: 'value' }],
+      }),
+    }], { threshold: 1 });
+    const db = await openDb(twitterBookmarksIndexPath());
+    try {
+      const stored = db.exec("SELECT record_json FROM bookmark_media_taste WHERE asset_key = 'null-fields'")[0].values[0][0];
+      assert.deepEqual(JSON.parse(String(stored)), {
+        surface_type: 'other',
+        nested: { keep: 'value' },
+        array: [null, { keep: 'value' }],
+      });
+    } finally { db.close(); }
+
+    const exportPath = path.join(dir, 'null-fields.jsonl');
+    assert.equal(await exportJsonl(exportPath), 1);
+    const exported = JSON.parse((await fs.promises.readFile(exportPath, 'utf8')).trim()) as Record<string, unknown>;
+    assert.deepEqual(JSON.parse(String(exported.record_json)), {
+      surface_type: 'other',
+      nested: { keep: 'value' },
+      array: [null, { keep: 'value' }],
+    });
+  } finally { await finish(saved); }
+});
+
 test('repair metadata survives stored rows, exports, and result logs', async () => {
   const saved = process.env.FT_DATA_DIR;
   const dir = await isolated();

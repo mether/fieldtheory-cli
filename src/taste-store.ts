@@ -98,6 +98,32 @@ function repairReasonValue(value: unknown): string | null {
   return String(value).slice(0, 500);
 }
 
+/** Keep null object properties out of persisted tag records and their exports. */
+function withoutNullProperties(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map((item) => withoutNullProperties(item));
+  if (!value || typeof value !== 'object') return value;
+  const output: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (child !== null) output[key] = withoutNullProperties(child);
+  }
+  return output;
+}
+
+function normaliseRecordJson(value: unknown): string {
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value) as unknown;
+      const normalised = JSON.stringify(withoutNullProperties(parsed));
+      return normalised === undefined ? value : normalised;
+    } catch {
+      return value;
+    }
+  }
+  const normalised = JSON.stringify(withoutNullProperties(value));
+  if (normalised === undefined) throw new Error('Taste record_json must be JSON serializable.');
+  return normalised;
+}
+
 function recordRepairMetadata(recordJson: string): { repairAttempts: number | null; repairReason: string | null } {
   try {
     const parsed = JSON.parse(recordJson) as unknown;
@@ -142,8 +168,8 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
 
   const record = pick(input, 'record_json', 'recordJson') ?? input.record;
   let recordJson: string;
-  if (typeof record === 'string') recordJson = record;
-  else if (record && typeof record === 'object') recordJson = JSON.stringify(record);
+  if (typeof record === 'string') recordJson = normaliseRecordJson(record);
+  else if (record && typeof record === 'object') recordJson = normaliseRecordJson(record);
   else throw new Error(`Taste row ${assetKey} is missing record_json.`);
 
   const metadata = recordRepairMetadata(recordJson);
@@ -382,7 +408,7 @@ export async function staleAssets(vocabularyHash: string): Promise<TasteRow[]> {
 
 function mapTasteRows(values: unknown[][]): TasteRow[] {
   return values.map((row) => {
-    const recordJson = String(row[8] ?? '');
+    const recordJson = normaliseRecordJson(String(row[8] ?? ''));
     const metadata = recordRepairMetadata(recordJson);
     return {
       asset_key: String(row[0]),

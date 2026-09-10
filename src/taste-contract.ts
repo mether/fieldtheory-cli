@@ -101,6 +101,17 @@ export function stableStringify(value: JsonValue): string {
   return JSON.stringify(value) as string;
 }
 
+/** Render an offending value without letting a provider payload make errors unwieldy. */
+export function formatTasteValue(value: unknown): string {
+  let rendered: string;
+  try {
+    rendered = JSON.stringify(value) ?? String(value);
+  } catch {
+    rendered = String(value);
+  }
+  return rendered.slice(0, 60);
+}
+
 function sha256(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex');
 }
@@ -125,7 +136,7 @@ function validateSchemaNode(value: unknown, schema: JsonObject, location: string
   if (Array.isArray(enumValues) && !enumValues.some((candidate) => candidate === value)) {
     throw validationError(
       'enum_outside_vocabulary',
-      `${location} is outside the controlled vocabulary`,
+      `${location} is outside the controlled vocabulary (got ${formatTasteValue(value)})`,
       { path: location, value: value as JsonValue, allowed: enumValues },
     );
   }
@@ -283,6 +294,42 @@ function normaliseSoftRules(output: JsonObject, schema: JsonObject): string[] {
   return [...changed];
 }
 
+/** Remove provider-emitted null properties before schema and cross-field checks. */
+function normaliseNullProperties(value: JsonValue, schema: JsonObject, location: string): string[] {
+  const changed: string[] = [];
+  if (schema.type === 'object' && isObject(value)) {
+    const properties = isObject(schema.properties) ? schema.properties : {};
+    const required = new Set(
+      Array.isArray(schema.required)
+        ? schema.required.filter((key): key is string => typeof key === 'string')
+        : [],
+    );
+    for (const [key, childSchema] of Object.entries(properties)) {
+      if (!(key in value)) continue;
+      if (value[key] === null) {
+        const childLocation = `${location}.${key}`;
+        if (key === 'other_values' && !required.has(key)) {
+          value[key] = {};
+        } else {
+          delete value[key];
+        }
+        changed.push(childLocation.startsWith('$.') ? childLocation.slice(2) : childLocation);
+        continue;
+      }
+      if (isObject(childSchema)) {
+        changed.push(...normaliseNullProperties(value[key], childSchema, `${location}.${key}`));
+      }
+    }
+    return changed;
+  }
+  if (schema.type === 'array' && Array.isArray(value) && isObject(schema.items)) {
+    value.forEach((item, index) => {
+      changed.push(...normaliseNullProperties(item, schema.items as JsonObject, `${location}[${index}]`));
+    });
+  }
+  return changed;
+}
+
 function validateContractRecord(
   contract: TasteContractDocument,
   record: unknown,
@@ -295,7 +342,10 @@ function validateContractRecord(
 
   const schema = contractSchema(contract, mediaKind);
   const output = structuredClone(record) as JsonObject;
-  const normalised = normaliseSoftRules(output, schema);
+  const normalised = [
+    ...normaliseNullProperties(output, schema, '$'),
+    ...normaliseSoftRules(output, schema),
+  ];
   validateSchemaNode(output, schema, '$');
 
   // A still may omit media_kind for back-compat; an explicit kind must agree.
@@ -326,15 +376,15 @@ function validateContractRecord(
     if (!subtypeValues.includes(output.subtype as JsonValue)) {
       throw validationError(
         'subtype_invalid',
-        `$.subtype is invalid for surface_type ${surface}`,
+        `$.subtype is invalid for surface_type ${surface} (got ${formatTasteValue(output.subtype)})`,
         { path: '$.subtype', field: 'subtype', surface: surfaceName, value: output.subtype as JsonValue, allowed: subtypeValues },
       );
     }
   } else if ('subtype' in output) {
     throw validationError(
       'subtype_unsupported',
-      `$.subtype is not supported for surface_type ${String(surface)}`,
-      { path: '$.subtype', field: 'subtype', surface: String(surface) },
+      `$.subtype is not supported for surface_type ${String(surface)} (got ${formatTasteValue(output.subtype)})`,
+      { path: '$.subtype', field: 'subtype', surface: String(surface), value: output.subtype as JsonValue },
     );
   }
 

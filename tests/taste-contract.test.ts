@@ -145,6 +145,46 @@ test('rejects a subtype belonging to another surface', () => {
   );
 });
 
+test('treats provider nulls as absent for optional fields and keeps required errors', () => {
+  const loaded = loadTasteContract(v2FixturePath);
+  const other = loaded.validateRecord(
+    v2StillRecord({ surface_type: 'other', subtype: null, media_kind: null, other_values: { surface_type: 'custom surface' } }),
+    'still',
+  );
+  assert.equal('subtype' in other, false);
+  assert.equal(other.media_kind, 'still');
+  assert.deepEqual(other.other_values, { surface_type: 'custom surface' });
+  const emptyOther = loaded.validateRecord(v2StillRecord({ other_values: null }), 'still');
+  assert.deepEqual(emptyOther.other_values, {});
+
+  assert.throws(
+    () => loaded.validateRecord(v2StillRecord({ subtype: null }), 'still'),
+    /\$\.subtype is required for surface_type dashboard_saas/,
+  );
+  assert.throws(
+    () => loaded.validateRecord(v2StillRecord({ notes: null }), 'still'),
+    /\$\.notes is required/,
+  );
+});
+
+test('controlled-vocabulary errors include a clipped offending value', () => {
+  const loaded = loadTasteContract(fixturePath);
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ subtype: 'hero' }), 'still'),
+    /\$\.subtype is invalid for surface_type dashboard_saas \(got "hero"\)/,
+  );
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ elements: ['chart', null] }), 'still'),
+    /\$\.elements\[1\] is outside the controlled vocabulary \(got null\)/,
+  );
+  const longValue = 'x'.repeat(100);
+  assert.throws(
+    () => loaded.validateRecord(stillRecord({ elements: ['chart', longValue] }), 'still'),
+    (error: unknown) => error instanceof Error && error.message.includes(`got ${JSON.stringify(longValue).slice(0, 60)}`)
+      && !error.message.includes(JSON.stringify(longValue)),
+  );
+});
+
 test('video records require every motion facet and still records carry none', () => {
   const loaded = loadTasteContract(fixturePath);
   const missingPacing = videoRecord();

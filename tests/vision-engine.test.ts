@@ -236,6 +236,25 @@ test('v2 contract derives to a provider-safe schema for still and video', () => 
     assert.deepEqual(violations, [], `${kind} provider schema violations`);
     assert.deepEqual(provider.required, Object.keys(provider.properties as Record<string, unknown>));
     assert.equal(provider.additionalProperties, false);
+    const source = contract.schemaFor(kind);
+    const sourceRequired = new Set(
+      Array.isArray(source.required)
+        ? source.required.filter((key): key is string => typeof key === 'string')
+        : [],
+    );
+    const providerProperties = provider.properties as Record<string, unknown>;
+    const sourceProperties = source.properties as Record<string, JsonObject>;
+    for (const [key, child] of Object.entries(sourceProperties)) {
+      if (sourceRequired.has(key) || !(key in providerProperties)) continue;
+      const providerChild = providerProperties[key] as JsonObject;
+      assert.ok(
+        Array.isArray(providerChild.type) && providerChild.type.includes('null'),
+        `${kind}.${key} should remain nullable in the provider projection`,
+      );
+      if (Array.isArray(child.enum)) {
+        assert.ok(Array.isArray(providerChild.enum) && providerChild.enum.includes(null), `${kind}.${key} enum should include null`);
+      }
+    }
     if (kind === 'video') assert.deepEqual(provider.properties?.media_kind, { enum: ['video'], type: 'string' });
   }
 });

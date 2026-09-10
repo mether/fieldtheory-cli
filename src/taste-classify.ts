@@ -28,6 +28,7 @@ import {
   type FrameExtractionResult,
 } from './taste-frames.js';
 import {
+  formatTasteValue,
   loadTasteContract,
   TasteValidationError,
   type JsonObject,
@@ -807,6 +808,9 @@ export function repairPrompt(error: unknown): string {
   const field = details.field ?? path.replace(/^\$\.?/, '');
   const surface = details.surface ?? 'the selected surface';
   const allowed = (details.allowed ?? []).map((value) => String(value)).join(', ');
+  const got = Object.prototype.hasOwnProperty.call(details, 'value')
+    ? ` (got ${formatTasteValue(details.value)})`
+    : '';
   let rule: string;
   switch (issue.code) {
     case 'other_label_required':
@@ -816,13 +820,13 @@ export function repairPrompt(error: unknown): string {
       rule = `surface_type is \`${surface}\` but subtype is missing. Either choose one of the allowed ${surface} subtypes: ${allowed}, or choose a different surface_type with a matching subtype.`;
       break;
     case 'subtype_invalid':
-      rule = `subtype does not belong to surface_type \`${surface}\`. Either choose one of the allowed ${surface} subtypes: ${allowed}, or choose a different surface_type whose subtype matches.`;
+      rule = `subtype does not belong to surface_type \`${surface}\`${got}. Either choose one of the allowed ${surface} subtypes: ${allowed}, or choose a different surface_type whose subtype matches.`;
       break;
     case 'subtype_unsupported':
-      rule = `surface_type is \`${surface}\`, which does not accept subtype. Either omit subtype, or choose a surface_type with a matching subtype.`;
+      rule = `surface_type is \`${surface}\`, which does not accept subtype${got}. Either omit subtype, or choose a surface_type with a matching subtype.`;
       break;
     case 'enum_outside_vocabulary':
-      rule = `${path} is outside the controlled vocabulary. Either choose one of the allowed values: ${allowed}, or choose the closest listed value instead.`;
+      rule = `${path} is outside the controlled vocabulary${got}. Either choose one of the allowed values: ${allowed}, or choose the closest listed value instead.`;
       break;
     case 'required_field':
       rule = `${path} is required. Either provide a valid value for it, or choose a different valid record shape that does not require it.`;
