@@ -90,14 +90,23 @@ test('classify-taste dry-run JSON output includes worklist keys', () => {
   assert.match(classifySource, /JSON\.stringify\(\{ worklistCounts: summary\.worklistCounts, keys \}\)/);
 });
 
-test('sync classify wiring has no category or domain classifier call', () => {
+test('sync classify wiring runs category and domain classifiers before taste and honours --no-taste', () => {
   const source = fs.readFileSync(path.resolve('src/cli.ts'), 'utf8');
+  const classifyNewStart = source.indexOf('async function classifyNew');
   const syncStart = source.indexOf(".command('sync')");
   const searchStart = source.indexOf(".command('search')", syncStart);
-  assert.ok(syncStart >= 0 && searchStart > syncStart);
-  const syncSource = source.slice(syncStart, searchStart);
-  assert.match(syncSource, /runTastePass\(/);
-  assert.doesNotMatch(syncSource, /classifyWithLlm|classifyDomainsWithLlm|classifyNew/);
+  assert.ok(classifyNewStart >= 0 && syncStart >= 0 && searchStart > syncStart);
+  const syncSource = source.slice(classifyNewStart, searchStart);
+  const categoryIndex = syncSource.indexOf('classifyWithLlm');
+  const domainIndex = syncSource.indexOf('classifyDomainsWithLlm');
+  const tasteIndex = syncSource.indexOf('await runTastePass(');
+  assert.ok(categoryIndex >= 0, 'sync must run the category classifier');
+  assert.ok(domainIndex > categoryIndex, 'sync must run domains after categories');
+  assert.ok(tasteIndex > domainIndex, 'sync must run taste after categories and domains');
+  assert.match(syncSource, /newCount > 0/);
+  assert.match(syncSource, /\.option\('--no-taste'/);
+  assert.match(syncSource, /options\.taste !== false/);
+  assert.match(syncSource, /if \(options\.classify && options\.taste !== false\)[\s\S]*await runTastePass\(/);
 });
 
 test('classify-taste --limit 3 tags at most three assets', async () => {

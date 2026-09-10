@@ -56,7 +56,7 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft sync --gaps` | Backfill quoted tweets, expand truncated/X Article text, enrich linked articles, and fill any media gaps (media fetched here is tagged on the next `ft sync --classify`) |
 | `ft sync --folders` | Also sync X bookmark folder tags (read-only mirror of X state) |
 | `ft sync --folder <name>` | Sync a single folder by name (exact or unambiguous prefix) |
-| `ft sync --classify` | Sync, fetch media, and run the stills-only taste vision pass for downloaded assets (regardless of new bookmark count); set `FT_TASTE_INCLUDE_VIDEO=1` to include clips |
+| `ft sync --classify` | sync, fetch media, classify categories and domains, then run the taste vision pass on new stills |
 | `ft sync --api` | Sync via OAuth API (cross-platform) |
 | `ft auth` | Set up OAuth for API-based sync (optional) |
 

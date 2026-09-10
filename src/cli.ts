@@ -781,6 +781,59 @@ export function buildCli() {
     return idx.newRecords;
   }
 
+  /** Classify newly indexed bookmarks using the upstream category/domain pass.
+   *
+   * Sync keeps these text classifiers ahead of the taste pass for compatibility
+   * with callers that rely on category labels. Each classifier is best effort so
+   * a provider or batch failure does not prevent the vision pass from running.
+   */
+  async function classifyNew(override?: string): Promise<void> {
+    let engine;
+    try {
+      engine = await resolveEngine({ override });
+    } catch (error) {
+      process.stderr.write(`  Category/domain classification unavailable: ${(error as Error).message}\n`);
+      return;
+    }
+
+    const start = Date.now();
+    process.stderr.write('  Classifying new bookmarks (categories)...\n');
+    try {
+      const catResult = await classifyWithLlm({
+        engine,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - start) / 1000);
+          process.stderr.write(`  Categories: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
+        },
+      });
+      if (catResult.classified > 0) {
+        process.stderr.write(`  \u2713 ${catResult.classified} categorized\n`);
+      }
+    } catch (error) {
+      process.stderr.write(`  Category classification failed: ${(error as Error).message}\n`);
+    }
+
+    const domStart = Date.now();
+    process.stderr.write('  Classifying new bookmarks (domains)...\n');
+    try {
+      const domResult = await classifyDomainsWithLlm({
+        engine,
+        all: false,
+        onBatch: (done: number, total: number) => {
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const elapsed = Math.round((Date.now() - domStart) / 1000);
+          process.stderr.write(`  Domains: ${done}/${total} (${pct}%) \u2502 ${elapsed}s elapsed\n`);
+        },
+      });
+      if (domResult.classified > 0) {
+        process.stderr.write(`  \u2713 ${domResult.classified} domains assigned\n`);
+      }
+    } catch (error) {
+      process.stderr.write(`  Domain classification failed: ${(error as Error).message}\n`);
+    }
+  }
+
   function parseTasteCeiling(value: string): number {
     const parsed = Number(value);
     if (!Number.isFinite(parsed) || parsed < 0) {
@@ -857,7 +910,8 @@ export function buildCli() {
     .option('--continue', 'Resume a previous sync that was interrupted or hit the page limit', false)
     .option('--gaps', 'Backfill missing data (quoted tweets, truncated articles, linked article content)', false)
     .option('--yes', 'Skip confirmation prompts', false)
-    .option('--classify', 'Run the taste vision pass after syncing media', false)
+    .option('--classify', 'Classify categories and domains, then run the taste vision pass after syncing media', false)
+    .option('--no-taste', 'Skip the taste vision pass (category and domain classification still run)')
     .option('--no-media', 'Skip downloading media assets after syncing (default: media is downloaded)')
     .option('--media-max-bytes <n>', 'Per-asset byte limit for media downloads (default: 200 MB)', (v: string) => Number(v), DEFAULT_MEDIA_MAX_BYTES)
     .option('--skip-profile-images', 'Skip downloading author profile images', false)
@@ -1025,14 +1079,21 @@ export function buildCli() {
           console.log(`  \u2713 Data: ${dataDir()}\n`);
           warnIfEmpty(result.totalBookmarks);
           await postSyncMediaFetch();
-          await rebuildIndex();
-          if (options.classify) {
-            await runTastePass({
-              engine: engineOverride,
-              maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
-              maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
-              includeVideo: envTasteIncludeVideo(),
-            });
+          const newCount = await rebuildIndex();
+          if (options.classify && newCount > 0) {
+            await classifyNew(engineOverride);
+          }
+          if (options.classify && options.taste !== false) {
+            try {
+              await runTastePass({
+                engine: engineOverride,
+                maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
+                maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                includeVideo: envTasteIncludeVideo(),
+              });
+            } catch (error) {
+              process.stderr.write(`  Taste classification failed: ${(error as Error).message}\n`);
+            }
           }
         } else {
           const startTime = Date.now();
@@ -1172,14 +1233,21 @@ export function buildCli() {
 
           await postSyncMediaFetch();
 
-          await rebuildIndex();
-          if (options.classify) {
-            await runTastePass({
-              engine: engineOverride,
-              maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
-              maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
-              includeVideo: envTasteIncludeVideo(),
-            });
+          const newCount = await rebuildIndex();
+          if (options.classify && newCount > 0) {
+            await classifyNew(engineOverride);
+          }
+          if (options.classify && options.taste !== false) {
+            try {
+              await runTastePass({
+                engine: engineOverride,
+                maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
+                maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                includeVideo: envTasteIncludeVideo(),
+              });
+            } catch (error) {
+              process.stderr.write(`  Taste classification failed: ${(error as Error).message}\n`);
+            }
           }
         }
 
