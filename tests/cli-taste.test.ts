@@ -73,7 +73,7 @@ test('taste commands expose classify-taste flags and export/import subcommands',
   const classify = cli.commands.find((command) => command.name() === 'classify-taste');
   assert.ok(classify);
   const options = classify.options.map((option) => option.long);
-  for (const expected of ['--limit', '--assets', '--max-assets', '--max-cost-usd', '--dry-run', '--json', '--retag-stale', '--retag-legacy', '--retry-unknown', '--include-video', '--engine']) {
+  for (const expected of ['--limit', '--assets', '--max-assets', '--max-cost-usd', '--dry-run', '--json', '--model', '--effort', '--retag-stale', '--retag-legacy', '--retry-unknown', '--include-video', '--engine']) {
     assert.ok(options.includes(expected), `missing ${expected}`);
   }
   const taste = cli.commands.find((command) => command.name() === 'taste');
@@ -87,7 +87,24 @@ test('classify-taste dry-run JSON output includes worklist keys', () => {
   const classifyStart = source.indexOf(".command('classify-taste')");
   const classifyEnd = source.indexOf("// ── classify", classifyStart);
   const classifySource = source.slice(classifyStart, classifyEnd);
-  assert.match(classifySource, /JSON\.stringify\(\{ worklistCounts: summary\.worklistCounts, keys \}\)/);
+  assert.match(classifySource, /JSON\.stringify\(\{[\s\S]*worklistCounts: summary\.worklistCounts,[\s\S]*keys,[\s\S]*engine:/);
+});
+
+test('classify-taste forwards model and effort to the vision engine profile', async () => {
+  let profile: Record<string, unknown> | undefined;
+  const result = await runTasteClassify({
+    ...classifierOptions({
+      model: 'claude-sonnet-4-5',
+      effort: 'high',
+      engine: async (_entry, options) => {
+        profile = options;
+        return { ok: true, record: { surface_type: 'other', relevance: 'design_relevant' } };
+      },
+    }),
+  });
+  assert.equal(result.tagged, 1);
+  assert.equal(profile?.model, 'claude-sonnet-4-5');
+  assert.equal(profile?.effort, 'high');
 });
 
 test('sync classify wiring runs category and domain classifiers before taste and honours --no-taste', () => {

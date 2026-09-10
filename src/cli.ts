@@ -847,6 +847,12 @@ export function buildCli() {
     return raw == null || raw.trim() === '' ? undefined : parseTasteCeiling(raw);
   }
 
+  function envTasteSetting(name: string): string | undefined {
+    const raw = process.env[name];
+    const value = raw?.trim();
+    return value || undefined;
+  }
+
   function envTasteIncludeVideo(): boolean {
     return process.env.FT_TASTE_INCLUDE_VIDEO === '1';
   }
@@ -1089,6 +1095,8 @@ export function buildCli() {
                 engine: engineOverride,
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                model: envTasteSetting('FT_TASTE_MODEL'),
+                effort: envTasteSetting('FT_TASTE_EFFORT'),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1243,6 +1251,8 @@ export function buildCli() {
                 engine: engineOverride,
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                model: envTasteSetting('FT_TASTE_MODEL'),
+                effort: envTasteSetting('FT_TASTE_EFFORT'),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1497,6 +1507,8 @@ export function buildCli() {
     .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
     .option('--dry-run', 'Print worklist counts without invoking an engine', false)
     .option('--json', 'Print dry-run counts and worklist keys as JSON', false)
+    .option('--model <name>', 'Model alias/name passed to the taste vision engine')
+    .option('--effort <level>', 'Reasoning effort passed to the taste vision engine')
     .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
@@ -1505,6 +1517,15 @@ export function buildCli() {
     .action(safe(async (options) => {
       if (!requireData()) return;
       const assets = options.assets ? readTasteAssetList(String(options.assets)) : undefined;
+      const model = options.model ? String(options.model).trim() : undefined;
+      const effort = options.effort ? String(options.effort).trim() : undefined;
+      const resolvedDryRunEngine = options.dryRun && options.json
+        ? await resolveEngine({
+          ...(options.engine ? { override: String(options.engine) } : {}),
+          ...(model ? { model } : {}),
+          ...(effort ? { effort } : {}),
+        })
+        : undefined;
       const summary = await runTastePass({
         ...(assets ? { assets } : {}),
         ...(options.limit != null ? { limit: Number(options.limit) } : {}),
@@ -1516,11 +1537,18 @@ export function buildCli() {
         ...(options.retryUnknown ? { retryUnknown: true } : {}),
         ...(options.includeVideo ? { includeVideo: true } : {}),
         ...(options.engine ? { engine: String(options.engine) } : {}),
+        ...(model ? { model } : {}),
+        ...(effort ? { effort } : {}),
       });
       if (summary.dryRun) {
         if (options.json) {
           const keys = summary.worklistKeys ?? [];
-          process.stdout.write(`${JSON.stringify({ worklistCounts: summary.worklistCounts, keys })}\n`);
+          process.stdout.write(`${JSON.stringify({
+            worklistCounts: summary.worklistCounts,
+            keys,
+            engine: resolvedDryRunEngine?.name ?? null,
+            model: resolvedDryRunEngine?.model ?? null,
+          })}\n`);
         } else {
           process.stdout.write(
             `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `

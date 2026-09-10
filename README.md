@@ -83,7 +83,7 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
 | `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
-| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract (stills by default; `--include-video` opts clips in); supports bounded dry runs, retries, and explicit re-tag flags |
+| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract (stills by default; `--include-video` opts clips in); supports bounded dry runs, `--model`, retries, and explicit re-tag flags |
 | `ft taste export [--out <path>]` | Export durable per-asset taste rows as JSONL |
 | `ft taste import <path>` | Restore taste rows from JSONL; legacy corpus imports use `--crosswalk <path> --corpus <path> [--db <path>]` |
 | `ft model` | View or change the default LLM engine |
