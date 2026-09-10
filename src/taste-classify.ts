@@ -29,17 +29,23 @@ import {
 } from './taste-frames.js';
 import {
   loadTasteContract,
+  TasteValidationError,
   type JsonObject,
   type LoadedTasteContract,
   type MediaKind,
+  type TasteValidationErrorDetails,
+  type TasteValidationResult,
 } from './taste-contract.js';
 import {
+  isCodexStartupFailure,
   runVisionCall as defaultRunVisionCall,
+  VISION_RETRY_BACKOFF_MS,
   type VisionEngineName,
   type VisionFailureClass,
   type VisionMediaEntry,
   type VisionOutputSchemaState,
   type VisionUsage,
+  type VisionValidationError,
 } from './vision-engine.js';
 import type { ResolvedEngine } from './engine.js';
 import type { BookmarkMediaObject, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
@@ -181,6 +187,8 @@ interface StorePort {
     usage?: VisionUsage | null,
     repairAttempts?: number,
     repairReason?: string | null,
+    normalised?: string[] | null,
+    retryReason?: string | null,
   ) => Promise<void> | void;
   reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
   allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
@@ -248,6 +256,7 @@ export interface TasteContractLike {
   hashes?: { vocabulary_sha256?: string; prompt_sha256?: string };
   schemaFor?: (mediaKind: MediaKind) => JsonObject;
   validateRecord?: (record: unknown, mediaKind: MediaKind) => JsonObject;
+  validateRecordDetailed?: (record: unknown, mediaKind: MediaKind) => TasteValidationResult;
 }
 
 export interface TasteClassifySummary {
@@ -666,7 +675,34 @@ interface NormalizedEngineResult {
   error?: string;
   engine?: string;
   usage?: VisionUsage;
+  normalised?: string[];
+  retryReason?: string;
+  validationError?: VisionValidationError;
   costSource?: 'reported' | 'derived' | 'unknown' | string;
+}
+
+interface ValidationIssue {
+  code?: string;
+  details?: TasteValidationErrorDetails;
+  message: string;
+}
+
+function normalisedFields(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const fields = value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+  return fields.length ? [...new Set(fields)] : [];
+}
+
+function validationIssue(value: unknown): ValidationIssue | undefined {
+  if (value instanceof TasteValidationError) return { code: value.code, details: value.details, message: value.message };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const object = value as Record<string, unknown>;
+  const message = valueString(object.message);
+  if (!message) return undefined;
+  const details = object.details && typeof object.details === 'object' && !Array.isArray(object.details)
+    ? object.details as TasteValidationErrorDetails
+    : undefined;
+  return { code: valueString(object.code), details, message };
 }
 
 function normalizeEngineResult(value: unknown): NormalizedEngineResult {
@@ -682,6 +718,8 @@ function normalizeEngineResult(value: unknown): NormalizedEngineResult {
         costUsd,
         engine: valueString(object.engine),
         usage: normalizeUsage(object.usage),
+        normalised: normalisedFields(object.normalised),
+        retryReason: valueString(object.retryReason ?? object.retry_reason),
         costSource: valueString(object.costSource ?? object.cost_source),
       };
     }
@@ -693,12 +731,22 @@ function normalizeEngineResult(value: unknown): NormalizedEngineResult {
         error: valueString(object.error) ?? 'vision call failed',
         engine: valueString(object.engine),
         usage: normalizeUsage(object.usage),
+        retryReason: valueString(object.retryReason ?? object.retry_reason),
+        validationError: validationIssue(object.validationError ?? object.validation_error) as VisionValidationError | undefined,
         costSource: valueString(object.costSource ?? object.cost_source),
       };
     }
     // An injected engine may return the bare record for convenience.
     if ('surface_type' in object || 'relevance' in object) {
-      return { ok: true, record: object as JsonObject, costUsd, usage: normalizeUsage(object.usage), costSource: valueString(object.costSource ?? object.cost_source) };
+      return {
+        ok: true,
+        record: object as JsonObject,
+        costUsd,
+        usage: normalizeUsage(object.usage),
+        normalised: normalisedFields(object.normalised),
+        retryReason: valueString(object.retryReason ?? object.retry_reason),
+        costSource: valueString(object.costSource ?? object.cost_source),
+      };
     }
   }
   return { ok: false, costUsd: 0, failure: 'invalid', error: 'vision engine returned no record' };
@@ -747,9 +795,49 @@ function repairEnabled(options: TasteClassifyOptions): boolean {
   return options.repair !== false && process.env.FT_TASTE_NO_REPAIR !== '1';
 }
 
-function repairPrompt(error: string): string {
-  const clipped = error.slice(0, 500);
-  return `Your previous record was rejected: ${clipped}. Return a corrected record that satisfies every rule.`;
+export function repairPrompt(error: unknown): string {
+  const issue = validationIssue(error);
+  if (!issue?.code) {
+    const clipped = (issue?.message ?? String(error)).slice(0, 500);
+    return `Your previous record was rejected: ${clipped}. Return a corrected record that satisfies every rule.`;
+  }
+
+  const details = issue.details ?? {};
+  const path = details.path ?? '$';
+  const field = details.field ?? path.replace(/^\$\.?/, '');
+  const surface = details.surface ?? 'the selected surface';
+  const allowed = (details.allowed ?? []).map((value) => String(value)).join(', ');
+  let rule: string;
+  switch (issue.code) {
+    case 'other_label_required':
+      rule = `${field} is \`other\` but other_values.${field} is missing. Either add other_values.${field} with a 2-5 word label, or choose the closest listed ${field} instead.`;
+      break;
+    case 'subtype_required':
+      rule = `surface_type is \`${surface}\` but subtype is missing. Either choose one of the allowed ${surface} subtypes: ${allowed}, or choose a different surface_type with a matching subtype.`;
+      break;
+    case 'subtype_invalid':
+      rule = `subtype does not belong to surface_type \`${surface}\`. Either choose one of the allowed ${surface} subtypes: ${allowed}, or choose a different surface_type whose subtype matches.`;
+      break;
+    case 'subtype_unsupported':
+      rule = `surface_type is \`${surface}\`, which does not accept subtype. Either omit subtype, or choose a surface_type with a matching subtype.`;
+      break;
+    case 'enum_outside_vocabulary':
+      rule = `${path} is outside the controlled vocabulary. Either choose one of the allowed values: ${allowed}, or choose the closest listed value instead.`;
+      break;
+    case 'required_field':
+      rule = `${path} is required. Either provide a valid value for it, or choose a different valid record shape that does not require it.`;
+      break;
+    case 'other_without_selection':
+      rule = `other_values.${field} has no matching \`${field}=other\` selection. Either remove that label, or choose ${field}=other and keep the label.`;
+      break;
+    case 'summary_duplicate':
+      rule = `summary must add an evocative register or metaphor rather than duplicate notes. Either rewrite summary with synthesis, or change notes so the two fields are distinct.`;
+      break;
+    default:
+      rule = `${path} violates a hard contract rule. Either provide a value that satisfies the rule, or choose another allowed value.`;
+      break;
+  }
+  return `Your previous record was rejected. Rule: ${rule} Return a corrected record that satisfies every rule.`;
 }
 
 function engineRunnerOf(engine: TasteClassifyOptions['engine']): EngineRunner {
@@ -955,6 +1043,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     usage?: VisionUsage;
     repairAttempts: number;
     repairReason?: string;
+    normalised: string[];
+    retryReason?: string;
     failureClass?: string;
     detail?: string;
     persist: () => Promise<void>;
@@ -969,6 +1059,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     repairAttempts = 0,
     repairReason?: string,
     resultCostUsd = costUsd,
+    normalised: string[] = [],
+    retryReason?: string,
   ): AssetOutcome => {
     const clippedDetail = detail.slice(0, 500);
     return {
@@ -979,6 +1071,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       usage,
       repairAttempts,
       repairReason,
+      normalised,
+      retryReason,
       failureClass,
       detail,
       persist: async () => {
@@ -990,6 +1084,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           usage,
           repairAttempts,
           repairReason,
+          normalised,
+          retryReason,
         ));
       },
     };
@@ -1032,9 +1128,12 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       };
       let result: NormalizedEngineResult = { ok: false, costUsd: 0, failure: 'invalid', error: 'vision call failed' };
       let record: JsonObject | undefined;
-      let validationError: string | undefined;
+      let validationError: ValidationIssue | string | undefined;
       let repairReason: string | undefined;
       let repairAttempts = 0;
+      let spawnRetryAttempts = 0;
+      let retryReason: string | undefined;
+      const normalised = new Set<string>();
       let totalCostUsd = 0;
       const totalUsage = emptyUsage();
       let sawUsage = false;
@@ -1044,14 +1143,23 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           ...(validationError ? { repairError: repairPrompt(validationError) } : {}),
         }));
         totalCostUsd = Number((totalCostUsd + result.costUsd).toFixed(12));
+        if (result.retryReason && !retryReason) retryReason = result.retryReason;
+        for (const field of result.normalised ?? []) normalised.add(field);
         sawUsage = sawUsage || Boolean(result.usage);
         addUsage(totalUsage, result.usage);
 
         if (!result.ok || !result.record) {
+          if (result.failure === 'spawn' && !result.retryReason && spawnRetryAttempts === 0
+              && isCodexStartupFailure(result.error ?? '')) {
+            spawnRetryAttempts = 1;
+            retryReason = result.error ?? 'Codex startup failure';
+            await new Promise<void>((resolve) => setTimeout(resolve, VISION_RETRY_BACKOFF_MS));
+            continue;
+          }
           if (result.failure === 'invalid' && repairEnabled(options) && repairAttempts === 0) {
             repairAttempts = 1;
-            validationError = result.error ?? 'vision call returned an invalid record';
-            repairReason = validationError;
+            validationError = result.validationError ?? result.error ?? 'vision call returned an invalid record';
+            repairReason = result.error ?? result.validationError?.message ?? 'vision call returned an invalid record';
             continue;
           }
           break;
@@ -1060,12 +1168,17 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
         record = result.record;
         if (isValidationCapable(contract)) {
           try {
-            record = contract.validateRecord(record, entry.mediaKind);
+            const validated = contract.validateRecordDetailed
+              ? contract.validateRecordDetailed(record, entry.mediaKind)
+              : { record: contract.validateRecord(record, entry.mediaKind), normalised: [] };
+            record = validated.record;
+            for (const field of validated.normalised) normalised.add(field);
           } catch (error) {
             if (repairEnabled(options) && repairAttempts === 0) {
               repairAttempts = 1;
-              validationError = (error as Error).message;
-              repairReason = validationError;
+              const issue = validationIssue(error);
+              validationError = issue ?? (error as Error).message;
+              repairReason = issue?.message ?? (error as Error).message;
               continue;
             }
             result = {
@@ -1090,6 +1203,9 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           usage,
           repairAttempts,
           repairReason,
+          totalCostUsd,
+          [...normalised],
+          retryReason,
         );
       }
 
@@ -1130,6 +1246,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
         usage,
         repairAttempts,
         repairReason: storedRepairReason,
+        normalised: [...normalised],
+        retryReason,
         persist: async () => {
           try {
             await writes.enqueue(() => store.appendResult?.(
@@ -1140,6 +1258,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
               usage,
               repairAttempts,
               storedRepairReason,
+              [...normalised],
+              retryReason,
             ));
             await writes.enqueue(() => store.upsertRows?.([row], options as unknown as Record<string, unknown>));
           } catch (error) {

@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildWorklist,
+  repairPrompt,
   runTasteClassify,
   type TasteClassifyOptions,
   type TasteManifestEntry,
   type TasteSkipEntry,
 } from '../src/taste-classify.js';
+import { TasteValidationError } from '../src/taste-contract.js';
 
 function bookmark(id: string, mediaObjects: unknown[], quoted?: unknown): Record<string, unknown> {
   return {
@@ -53,11 +55,11 @@ class FakeStore {
   failures = new Map<string, number>();
   unknown: string[] = [];
   costs: number[] = [];
-  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown; repairAttempts?: number; repairReason?: string | null }[] = [];
+  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown; repairAttempts?: number; repairReason?: string | null; normalised?: string[] | null; retryReason?: string | null }[] = [];
   async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
   appendAttempt(key: string): void { this.attempts.push(key); }
-  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown, repairAttempts?: number, repairReason?: string | null): void {
-    this.results.push({ key, outcome, costUsd, detail, usage, repairAttempts, repairReason });
+  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown, repairAttempts?: number, repairReason?: string | null, normalised?: string[] | null, retryReason?: string | null): void {
+    this.results.push({ key, outcome, costUsd, detail, usage, repairAttempts, repairReason, normalised, retryReason });
     if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
   }
   reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
@@ -362,6 +364,51 @@ test('invalid records get one repair retry and aggregate cost, usage, and metada
   assert.equal(JSON.parse(String(store.rows[0]?.record_json)).repair_reason, '$.surface_type is required');
   assert.equal(store.rows[0]?.repair_attempts, 1);
   assert.equal(store.rows[0]?.repair_reason, '$.surface_type is required');
+});
+
+test('repair prompt explains hard validation rules by error code', () => {
+  const missingOther = repairPrompt(new TasteValidationError(
+    'other_label_required',
+    'ignored message',
+    { field: 'surface_type', path: '$.other_values.surface_type' },
+  ));
+  assert.match(missingOther, /surface_type is `other` but other_values\.surface_type is missing/);
+  assert.match(missingOther, /Either add other_values\.surface_type with a 2-5 word label, or choose the closest listed surface_type instead/);
+
+  const subtype = repairPrompt(new TasteValidationError(
+    'subtype_invalid',
+    'ignored message',
+    { field: 'subtype', surface: 'dashboard_saas', value: 'hero', allowed: ['overview', 'detail_view'] },
+  ));
+  assert.match(subtype, /allowed dashboard_saas subtypes: overview, detail_view/);
+  assert.match(subtype, /choose a different surface_type/);
+
+  const enumFailure = repairPrompt(new TasteValidationError(
+    'enum_outside_vocabulary',
+    'ignored message',
+    { path: '$.elements[1]', value: 'unsupported', allowed: ['chart', 'table'] },
+  ));
+  assert.match(enumFailure, /\$\.elements\[1\] is outside the controlled vocabulary/);
+  assert.match(enumFailure, /allowed values: chart, table/);
+});
+
+test('spawn startup failures retry once and record retry_reason', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  let calls = 0;
+  const startupFailure = 'ERROR codex_models_manager::manager: failed to refresh available models: timeout waiting for child process to exit';
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => {
+      calls += 1;
+      if (calls === 1) return { ok: false, failure: 'spawn', error: startupFailure };
+      return { ok: true, record: baseRecord() };
+    },
+  }));
+  assert.equal(result.tagged, 1);
+  assert.equal(calls, 2);
+  assert.equal(store.results[0]?.retryReason, startupFailure);
 });
 
 test('a second invalid record stays failed:invalid with the second error', async () => {

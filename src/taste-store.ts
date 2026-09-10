@@ -511,6 +511,8 @@ export function appendResult(
   usage?: VisionUsage | null,
   repairAttempts?: number,
   repairReason?: string | null,
+  normalised?: string[] | null,
+  retryReason?: string | null,
 ): void {
   const detailValue = typeof detail === 'string' || detail == null ? detail : null;
   const usageValueForLine = usage ?? (detail && typeof detail === 'object' ? detail : null);
@@ -523,8 +525,10 @@ export function appendResult(
     ...(outcome.startsWith('failed:') || detailValue != null
       ? { detail: String(detailValue ?? 'unknown failure').slice(0, 500) }
       : {}),
+    normalised: normalised ?? [],
     ...(repairAttempts && repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
     ...(repairReason != null ? { repair_reason: repairReasonValue(repairReason) } : {}),
+    ...(retryReason != null ? { retry_reason: repairReasonValue(retryReason) } : {}),
     timestamp: new Date(configuredNow()).toISOString(),
   };
   const filePath = tasteAttemptsPath();
