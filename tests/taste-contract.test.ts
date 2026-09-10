@@ -156,16 +156,35 @@ test('video records require every motion facet and still records carry none', ()
   );
 });
 
-test('other selections require explanations and explanations require a matching other', () => {
+test('other selections require explanations and unrelated explanations are dropped', () => {
   const loaded = loadTasteContract(fixturePath);
   assert.throws(
     () => loaded.validateRecord(stillRecord({ palette: 'other' }), 'still'),
     /other_values\.palette is required/,
   );
-  assert.throws(
-    () => loaded.validateRecord(stillRecord({ other_values: { palette: 'warm sepia' } }), 'still'),
-    /other_values\.palette has no matching other selection/,
-  );
+  const result = loaded.validateRecord(stillRecord({ other_values: { palette: 'warm sepia' } }), 'still');
+  assert.deepEqual(result.other_values, {});
+});
+
+test('v2 soft rules normalise search terms, visible text, other labels, and bounded arrays', () => {
+  const loaded = loadTasteContract(v2FixturePath);
+  const input = v2StillRecord({
+    evidence: ['one', 'two', 'three', 'four', 'five', 'six'],
+    search_terms: ['Fraud Risk', 'fraud risk', 'Analytics', 'metrics', 'tables', 'ops', 'alerts', 'dense', 'dark', 'blue', 'extra'],
+    visible_text: 'x'.repeat(130),
+    elements: ['chart', 'table', 'headline_display', 'sidebar'],
+    other_values: { palette: 'warm sepia', mood: 'warm human' },
+  });
+  const detailed = loaded.validateRecordDetailed(input, 'still');
+  assert.deepEqual(detailed.record.search_terms, ['fraud risk', 'analytics', 'metrics', 'tables', 'ops', 'alerts', 'dense', 'dark', 'blue', 'extra']);
+  assert.equal(detailed.record.visible_text, 'x'.repeat(120));
+  assert.deepEqual(detailed.record.evidence, ['one', 'two', 'three', 'four']);
+  assert.deepEqual(detailed.record.elements, ['chart', 'table', 'headline_display']);
+  assert.deepEqual(detailed.record.other_values, {});
+  for (const field of ['search_terms', 'visible_text', 'evidence', 'elements', 'other_values.palette', 'other_values.mood']) {
+    assert.ok(detailed.normalised.includes(field), `expected ${field} in normalised fields`);
+  }
+  assert.equal(input.visible_text, 'x'.repeat(130));
 });
 
 test('valid still and video records pass validation without mutating input', () => {

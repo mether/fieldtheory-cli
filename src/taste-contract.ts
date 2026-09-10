@@ -27,6 +27,55 @@ export interface LoadedTasteContract {
   prompt: string;
   schemaFor(mediaKind: MediaKind): JsonObject;
   validateRecord(record: unknown, mediaKind: MediaKind): JsonObject;
+  validateRecordDetailed(record: unknown, mediaKind: MediaKind): TasteValidationResult;
+}
+
+export type TasteValidationErrorCode =
+  | 'const_mismatch'
+  | 'enum_outside_vocabulary'
+  | 'type_mismatch'
+  | 'empty_string'
+  | 'string_too_long'
+  | 'pattern_mismatch'
+  | 'array_type_mismatch'
+  | 'array_too_short'
+  | 'array_too_long'
+  | 'duplicate_items'
+  | 'object_type_mismatch'
+  | 'required_field'
+  | 'unknown_field'
+  | 'subtype_required'
+  | 'subtype_invalid'
+  | 'subtype_unsupported'
+  | 'summary_duplicate'
+  | 'other_label_required'
+  | 'other_without_selection';
+
+export interface TasteValidationErrorDetails {
+  path?: string;
+  field?: string;
+  surface?: string;
+  value?: JsonValue;
+  allowed?: JsonValue[];
+  max?: number;
+}
+
+export class TasteValidationError extends Error {
+  readonly code: TasteValidationErrorCode;
+  readonly details: TasteValidationErrorDetails;
+
+  constructor(code: TasteValidationErrorCode, message: string, details: TasteValidationErrorDetails = {}) {
+    super(message);
+    this.name = 'TasteValidationError';
+    this.code = code;
+    this.details = details;
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
+
+export interface TasteValidationResult {
+  record: JsonObject;
+  normalised: string[];
 }
 
 /** The prompt from the most recently loaded contract. */
@@ -65,40 +114,54 @@ function contractSchema(contract: TasteContractDocument, mediaKind: MediaKind): 
 
 function validateSchemaNode(value: unknown, schema: JsonObject, location: string): void {
   if ('const' in schema && value !== schema.const) {
-    throw new Error(`${location} must equal ${JSON.stringify(schema.const)}`);
+    throw validationError(
+      'const_mismatch',
+      `${location} must equal ${JSON.stringify(schema.const)}`,
+      { path: location, value: value as JsonValue, allowed: [schema.const as JsonValue] },
+    );
   }
 
   const enumValues = schema.enum;
   if (Array.isArray(enumValues) && !enumValues.some((candidate) => candidate === value)) {
-    throw new Error(`${location} is outside the controlled vocabulary`);
+    throw validationError(
+      'enum_outside_vocabulary',
+      `${location} is outside the controlled vocabulary`,
+      { path: location, value: value as JsonValue, allowed: enumValues },
+    );
   }
 
   if (schema.type === 'string') {
-    if (typeof value !== 'string') throw new Error(`${location} must be a string`);
+    if (typeof value !== 'string') {
+      throw validationError('type_mismatch', `${location} must be a string`, { path: location, value: value as JsonValue });
+    }
     if (typeof schema.minLength === 'number' && value.trim().length < schema.minLength) {
-      throw new Error(`${location} must not be empty`);
+      throw validationError('empty_string', `${location} must not be empty`, { path: location, max: schema.minLength });
     }
     if (typeof schema.maxLength === 'number' && value.length > schema.maxLength) {
-      throw new Error(`${location} must be at most ${schema.maxLength} characters`);
+      throw validationError(
+        'string_too_long',
+        `${location} must be at most ${schema.maxLength} characters`,
+        { path: location, max: schema.maxLength },
+      );
     }
     if (typeof schema.pattern === 'string' && !new RegExp(schema.pattern).test(value)) {
-      throw new Error(`${location} does not match the required pattern`);
+      throw validationError('pattern_mismatch', `${location} does not match the required pattern`, { path: location });
     }
     return;
   }
 
   if (schema.type === 'array') {
-    if (!Array.isArray(value)) throw new Error(`${location} must be an array`);
+    if (!Array.isArray(value)) throw validationError('array_type_mismatch', `${location} must be an array`, { path: location });
     if (typeof schema.minItems === 'number' && value.length < schema.minItems) {
-      throw new Error(`${location} has fewer than ${schema.minItems} items`);
+      throw validationError('array_too_short', `${location} has fewer than ${schema.minItems} items`, { path: location, max: schema.minItems });
     }
     if (typeof schema.maxItems === 'number' && value.length > schema.maxItems) {
-      throw new Error(`${location} has more than ${schema.maxItems} items`);
+      throw validationError('array_too_long', `${location} has more than ${schema.maxItems} items`, { path: location, max: schema.maxItems });
     }
     if (schema.uniqueItems === true) {
       const serialized = value.map((item) => JSON.stringify(item));
       if (new Set(serialized).size !== serialized.length) {
-        throw new Error(`${location} must contain unique items`);
+        throw validationError('duplicate_items', `${location} must contain unique items`, { path: location });
       }
     }
     const itemSchema = schema.items;
@@ -109,15 +172,17 @@ function validateSchemaNode(value: unknown, schema: JsonObject, location: string
   }
 
   if (schema.type === 'object') {
-    if (!isObject(value)) throw new Error(`${location} must be an object`);
+    if (!isObject(value)) throw validationError('object_type_mismatch', `${location} must be an object`, { path: location });
     const properties = isObject(schema.properties) ? schema.properties : {};
     const required = Array.isArray(schema.required) ? schema.required : [];
     for (const key of required) {
-      if (typeof key === 'string' && !(key in value)) throw new Error(`${location}.${key} is required`);
+      if (typeof key === 'string' && !(key in value)) {
+        throw validationError('required_field', `${location}.${key} is required`, { path: `${location}.${key}`, field: key });
+      }
     }
     if (schema.additionalProperties === false) {
       const unknown = Object.keys(value).find((key) => !(key in properties));
-      if (unknown) throw new Error(`${location}.${unknown} is not allowed`);
+      if (unknown) throw validationError('unknown_field', `${location}.${unknown} is not allowed`, { path: `${location}.${unknown}`, field: unknown });
     }
     for (const [key, child] of Object.entries(value)) {
       const childSchema = properties[key];
@@ -146,24 +211,98 @@ function normalizeProse(value: string): string {
   return value.toLowerCase().trim().split(/\s+/).join(' ');
 }
 
+function validationError(
+  code: TasteValidationErrorCode,
+  message: string,
+  details: TasteValidationErrorDetails = {},
+): TasteValidationError {
+  return new TasteValidationError(code, message, details);
+}
+
+function normaliseSoftRules(output: JsonObject, schema: JsonObject): string[] {
+  const changed = new Set<string>();
+  const properties = isObject(schema.properties) ? schema.properties : {};
+
+  const searchTerms = output.search_terms;
+  if (Array.isArray(searchTerms)) {
+    const deduplicated: JsonValue[] = [];
+    const seen = new Set<string>();
+    for (const term of searchTerms) {
+      const normalisedTerm = typeof term === 'string' ? term.toLowerCase() : term;
+      const key = JSON.stringify(normalisedTerm);
+      if (seen.has(key)) {
+        changed.add('search_terms');
+        continue;
+      }
+      seen.add(key);
+      deduplicated.push(normalisedTerm);
+      if (normalisedTerm !== term) changed.add('search_terms');
+    }
+    output.search_terms = deduplicated;
+  }
+
+  const visibleText = output.visible_text;
+  const visibleTextSchema = properties.visible_text;
+  if (typeof visibleText === 'string' && isObject(visibleTextSchema) && typeof visibleTextSchema.maxLength === 'number'
+      && visibleText.length > visibleTextSchema.maxLength) {
+    output.visible_text = visibleText.slice(0, visibleTextSchema.maxLength);
+    changed.add('visible_text');
+  }
+
+  const otherValues = output.other_values;
+  if (isObject(otherValues)) {
+    for (const field of Object.keys(otherValues)) {
+      const fieldSchema = properties[field];
+      if (!schemaAllowsOther(fieldSchema) || !selectedOther(output[field])) {
+        delete otherValues[field];
+        changed.add(`other_values.${field}`);
+      }
+    }
+  }
+
+  const truncateArrays = (value: JsonValue, node: JsonObject, location: string): void => {
+    const fieldName = location.startsWith('$.') ? location.slice(2) : location;
+    if (node.type === 'array' && Array.isArray(value)) {
+      if (typeof node.maxItems === 'number' && value.length > node.maxItems) {
+        value.splice(node.maxItems);
+        changed.add(fieldName);
+      }
+      const itemSchema = node.items;
+      if (isObject(itemSchema)) {
+        value.forEach((item, index) => truncateArrays(item, itemSchema, `${location}[${index}]`));
+      }
+      return;
+    }
+    if (node.type !== 'object' || !isObject(value)) return;
+    const childProperties = isObject(node.properties) ? node.properties : {};
+    for (const [key, child] of Object.entries(childProperties)) {
+      if (isObject(child) && key in value) truncateArrays(value[key], child, `${location}.${key}`);
+    }
+  };
+  truncateArrays(output, schema, '$');
+  return [...changed];
+}
+
 function validateContractRecord(
   contract: TasteContractDocument,
   record: unknown,
   mediaKind: MediaKind,
-): JsonObject {
+): TasteValidationResult {
   if (!contract.media_kinds.includes(mediaKind)) {
     throw new Error(`Unsupported taste media kind: ${mediaKind}`);
   }
   if (!isObject(record)) throw new Error(`Taste record must be a JSON object.`);
 
   const schema = contractSchema(contract, mediaKind);
-  validateSchemaNode(record, schema, '$');
+  const output = structuredClone(record) as JsonObject;
+  const normalised = normaliseSoftRules(output, schema);
+  validateSchemaNode(output, schema, '$');
 
   // A still may omit media_kind for back-compat; an explicit kind must agree.
-  if (mediaKind === 'video' && record.media_kind !== 'video') {
+  if (mediaKind === 'video' && output.media_kind !== 'video') {
     throw new Error('video record must carry media_kind "video"');
   }
-  if (mediaKind === 'still' && 'media_kind' in record && record.media_kind !== 'still') {
+  if (mediaKind === 'still' && 'media_kind' in output && output.media_kind !== 'still') {
     throw new Error('still record must carry media_kind "still" when present');
   }
 
@@ -171,48 +310,65 @@ function validateContractRecord(
   const subtypeDimensions = isObject(vocabulary.subtype_dimensions)
     ? vocabulary.subtype_dimensions
     : {};
-  const surface = record.surface_type;
+  const surface = output.surface_type;
+  const surfaceName = typeof surface === 'string' ? surface : String(surface);
   const subtypeValues = typeof surface === 'string' && Array.isArray(subtypeDimensions[surface])
     ? subtypeDimensions[surface]
     : undefined;
   if (subtypeValues) {
-    if (!('subtype' in record)) {
-      throw new Error(`$.subtype is required for surface_type ${surface}`);
+    if (!('subtype' in output)) {
+      throw validationError(
+        'subtype_required',
+        `$.subtype is required for surface_type ${surface}`,
+        { path: '$.subtype', field: 'subtype', surface: surfaceName, allowed: subtypeValues },
+      );
     }
-    if (!subtypeValues.includes(record.subtype as JsonValue)) {
-      throw new Error(`$.subtype is invalid for surface_type ${surface}`);
+    if (!subtypeValues.includes(output.subtype as JsonValue)) {
+      throw validationError(
+        'subtype_invalid',
+        `$.subtype is invalid for surface_type ${surface}`,
+        { path: '$.subtype', field: 'subtype', surface: surfaceName, value: output.subtype as JsonValue, allowed: subtypeValues },
+      );
     }
-  } else if ('subtype' in record) {
-    throw new Error(`$.subtype is not supported for surface_type ${String(surface)}`);
+  } else if ('subtype' in output) {
+    throw validationError(
+      'subtype_unsupported',
+      `$.subtype is not supported for surface_type ${String(surface)}`,
+      { path: '$.subtype', field: 'subtype', surface: String(surface) },
+    );
   }
 
-  if (typeof record.notes === 'string' && typeof record.summary === 'string' &&
-      normalizeProse(record.notes) === normalizeProse(record.summary)) {
-    throw new Error('$.summary must be an evocative register/metaphor, not duplicate notes');
+  if (typeof output.notes === 'string' && typeof output.summary === 'string' &&
+      normalizeProse(output.notes) === normalizeProse(output.summary)) {
+    throw validationError(
+      'summary_duplicate',
+      '$.summary must be an evocative register/metaphor, not duplicate notes',
+      { path: '$.summary', field: 'summary' },
+    );
   }
 
-  const otherValues = record.other_values;
+  const otherValues = output.other_values;
   const otherMap = isObject(otherValues) ? otherValues : {};
   const selectable: Record<string, unknown> = {};
   const properties = isObject(schema.properties) ? schema.properties : {};
   for (const [field, fieldSchema] of Object.entries(properties)) {
-    if (schemaAllowsOther(fieldSchema)) selectable[field] = record[field];
+    if (schemaAllowsOther(fieldSchema)) selectable[field] = output[field];
   }
 
   for (const [field, value] of Object.entries(selectable)) {
     if (selectedOther(value) && (typeof otherMap[field] !== 'string' || !otherMap[field].trim())) {
-      throw new Error(`$.other_values.${field} is required when ${field} uses other`);
+      throw validationError(
+        'other_label_required',
+        `$.other_values.${field} is required when ${field} uses other`,
+        { path: `$.other_values.${field}`, field },
+      );
     }
   }
-  for (const field of Object.keys(otherMap)) {
-    if (!selectedOther(selectable[field])) {
-      throw new Error(`$.other_values.${field} has no matching other selection`);
-    }
-  }
+  // Non-matching labels are a soft provider mistake: normalise them away
+  // before the hard schema and escape-hatch checks above.
 
-  const output = structuredClone(record) as JsonObject;
   if (mediaKind === 'still' && !('media_kind' in output)) output.media_kind = 'still';
-  return output;
+  return { record: output, normalised };
 }
 
 export function loadTasteContract(contractPath: string): LoadedTasteContract {
@@ -261,7 +417,8 @@ export function loadTasteContract(contractPath: string): LoadedTasteContract {
     path: resolved,
     prompt: contract.prompt,
     schemaFor: (mediaKind) => structuredClone(contractSchema(contract, mediaKind)),
-    validateRecord: (record, mediaKind) => validateContractRecord(contract, record, mediaKind),
+    validateRecord: (record, mediaKind) => validateContractRecord(contract, record, mediaKind).record,
+    validateRecordDetailed: (record, mediaKind) => validateContractRecord(contract, record, mediaKind),
   };
   prompt = loaded.prompt;
   activeContract = loaded;
@@ -278,4 +435,9 @@ export function schemaFor(mediaKind: MediaKind): JsonObject {
 export function validateRecord(record: unknown, mediaKind: MediaKind): JsonObject {
   if (!activeContract) throw new Error('Taste contract has not been loaded.');
   return activeContract.validateRecord(record, mediaKind);
+}
+
+export function validateRecordDetailed(record: unknown, mediaKind: MediaKind): TasteValidationResult {
+  if (!activeContract) throw new Error('Taste contract has not been loaded.');
+  return activeContract.validateRecordDetailed(record, mediaKind);
 }
