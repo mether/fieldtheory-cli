@@ -894,6 +894,7 @@ export function buildCli() {
       + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
       + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
     );
+    process.stderr.write(`  Taste schema: ${summary.schemaMode}\n`);
     if (summary.costUsd > 0 || summary.inputTokens > 0 || summary.cachedInputTokens > 0 || summary.outputTokens > 0) {
       const costDigits = summary.costUsd < 1 ? 4 : 2;
       process.stderr.write(

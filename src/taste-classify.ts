@@ -38,6 +38,7 @@ import {
   type VisionEngineName,
   type VisionFailureClass,
   type VisionMediaEntry,
+  type VisionOutputSchemaState,
   type VisionUsage,
 } from './vision-engine.js';
 import type { ResolvedEngine } from './engine.js';
@@ -270,6 +271,7 @@ export interface TasteClassifySummary {
   engine: string;
   model: string;
   effort: string;
+  schemaMode: 'active' | 'inline' | 'fallback';
   /** Exact post-join asset keys for dry-run consumers (calibration/QA). */
   worklistKeys?: string[];
   dryRun?: boolean;
@@ -928,12 +930,14 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     engine: profile.engine,
     model: profile.model,
     effort: profile.effort,
+    schemaMode: options.noOutputSchema || process.env.FT_TASTE_NO_OUTPUT_SCHEMA === '1' ? 'inline' : 'active',
     worklistKeys: built.worklist.map((entry) => entry.assetKey),
     ...(options.dryRun ? { dryRun: true } : {}),
   };
   if (options.dryRun) return summary;
 
   const runEngine = engineRunnerOf(options.engine);
+  const outputSchemaState: VisionOutputSchemaState = { rejected: false, noticePrinted: false };
   const runFrames = framesRunnerOf(options.frames);
   const writes = createTasteWriteQueue();
   const attemptedFailures = new Map<string, { path: string; reason: string }>();
@@ -1024,6 +1028,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
         effort: profile.effort,
         engine: profile.engine,
         ...(options.noOutputSchema ? { noOutputSchema: true } : {}),
+        outputSchemaState,
       };
       let result: NormalizedEngineResult = { ok: false, costUsd: 0, failure: 'invalid', error: 'vision call failed' };
       let record: JsonObject | undefined;
@@ -1270,6 +1275,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   await writes.flush();
   if (store.flush) await Promise.resolve(store.flush());
   else if (!options.store) flushTasteStore();
+
+  if (outputSchemaState.rejected) summary.schemaMode = 'fallback';
 
   const after = store.reconcileAttempts ? await store.reconcileAttempts() : reconciliation;
   const afterRecord = after as AttemptsReconciliation & {

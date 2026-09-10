@@ -12,11 +12,13 @@ import {
   deriveCodexCost,
   deriveCodexOutputSchema,
   extractVisionResult,
+  runVisionBatch,
   runVisionCall,
   type VisionSpawn,
 } from '../src/vision-engine.js';
 
 const fixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema.json');
+const v2FixturePath = path.join(import.meta.dirname, 'fixtures', 'tag-schema-v2.json');
 
 function stillRecord(overrides: JsonObject = {}): JsonObject {
   return {
@@ -188,6 +190,68 @@ test('Codex provider schema requires all retained properties, nulls optionals, a
   for (const key of ['if', 'then', 'dependentRequired', 'anyOf']) assert.equal(key in schema, false);
 });
 
+test('v2 contract derives to a provider-safe schema for still and video', () => {
+  const contract = loadTasteContract(v2FixturePath);
+  const unsupported = new Set([
+    'const',
+    'if',
+    'then',
+    'else',
+    'dependentRequired',
+    'dependentSchemas',
+    'anyOf',
+    'minItems',
+    'maxItems',
+    'minLength',
+    'maxLength',
+    'uniqueItems',
+    'pattern',
+    'format',
+  ]);
+  for (const kind of ['still', 'video'] as const) {
+    const provider = deriveCodexOutputSchema(contract.schemaFor(kind));
+    const violations: string[] = [];
+    const visit = (value: unknown, location: string): void => {
+      if (Array.isArray(value)) {
+        value.forEach((item, index) => visit(item, `${location}[${index}]`));
+        return;
+      }
+      if (!value || typeof value !== 'object') return;
+      const object = value as Record<string, unknown>;
+      for (const [key, child] of Object.entries(object)) {
+        if (unsupported.has(key)) violations.push(`${location}.${key}`);
+        visit(child, `${location}.${key}`);
+      }
+      const type = object.type;
+      if (type === 'array' || (Array.isArray(type) && type.includes('array'))) {
+        const items = object.items;
+        if (!items || typeof items !== 'object' || Array.isArray(items) || !('type' in items)) {
+          violations.push(`${location}.items must be a typed schema`);
+        }
+      }
+    };
+    visit(provider, '$');
+    assert.deepEqual(violations, [], `${kind} provider schema violations`);
+    assert.deepEqual(provider.required, Object.keys(provider.properties as Record<string, unknown>));
+    assert.equal(provider.additionalProperties, false);
+    if (kind === 'video') assert.deepEqual(provider.properties?.media_kind, { enum: ['video'], type: 'string' });
+  }
+});
+
+test('provider schema adds a type to unconstrained or enum-only array items', () => {
+  assert.deepEqual(deriveCodexOutputSchema({ type: 'array' }), {
+    type: 'array',
+    items: { type: 'string' },
+  });
+  assert.deepEqual(deriveCodexOutputSchema({
+    type: 'array',
+    items: { enum: ['x', 'y'], minLength: 1 },
+  }), {
+    type: 'array',
+    items: { enum: ['x', 'y'], type: 'string' },
+  });
+});
+
 test('active Codex argv uses a temp output schema and removes its inline schema block', () => {
   const contract = loadTasteContract(fixturePath);
   const built = buildVisionArgv(
@@ -254,6 +318,49 @@ test('Codex schema rejection retries with the inline schema and returns the vali
   assert.equal(calls.length, 2);
   assert.equal(calls[0]?.args.includes('--output-schema'), true);
   assert.equal(calls[1]?.args.includes('--output-schema'), false);
+});
+
+test('Codex schema rejection is remembered once for the rest of a batch', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const calls: Array<{ args: readonly string[] }> = [];
+  let attempt = 0;
+  const spawn = ((_command: string, args: readonly string[]) => {
+    calls.push({ args });
+    const child = new StubChild();
+    queueMicrotask(() => {
+      if (attempt++ === 0) {
+        child.stderr.emit('data', 'provider rejected output schema: unsupported keyword');
+        child.emit('close', 2, null);
+      } else {
+        child.stdout.emit('data', JSON.stringify(resultEvent(stillRecord())));
+        child.emit('close', 0, null);
+      }
+    });
+    return child;
+  }) as VisionSpawn;
+  const writes: string[] = [];
+  const originalWrite = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    writes.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    const results = await runVisionBatch(
+      [
+        { mediaKind: 'still', imagePath: '/tmp/media/a.png' },
+        { mediaKind: 'still', imagePath: '/tmp/media/b.png' },
+      ],
+      { contract, engine: 'codex', spawnImpl: spawn },
+    );
+    assert.equal(results.every((result) => result.ok), true);
+  } finally {
+    process.stderr.write = originalWrite;
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0]?.args.includes('--output-schema'), true);
+  assert.equal(calls[1]?.args.includes('--output-schema'), false);
+  assert.equal(calls[2]?.args.includes('--output-schema'), false);
+  assert.equal(writes.filter((line) => line.includes('Taste provider rejected --output-schema')).length, 1);
 });
 
 test('repair feedback is appended to the vision prompt', () => {

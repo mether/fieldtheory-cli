@@ -110,7 +110,15 @@ export interface VisionEngineOptions {
   repairError?: string;
   /** Disable Codex's provider-side output schema and retain the inline schema. */
   noOutputSchema?: boolean;
+  /** Shared by one run so a provider rejection switches later calls to inline. */
+  outputSchemaState?: VisionOutputSchemaState;
   dryRun?: boolean;
+}
+
+export interface VisionOutputSchemaState {
+  rejected: boolean;
+  noticePrinted: boolean;
+  schemaProbe?: Promise<void>;
 }
 
 export interface VisionDryRun {
@@ -266,6 +274,18 @@ const CONDITIONAL_SCHEMA_KEYS = new Set([
   'anyOf',
 ]);
 
+/** Keywords accepted by Codex/OpenAI strict structured outputs. */
+const PROVIDER_SCHEMA_KEYS = new Set([
+  'type',
+  'enum',
+  'items',
+  'properties',
+  'required',
+  'additionalProperties',
+  'description',
+  'title',
+]);
+
 function isFreeObjectSchema(value: unknown): boolean {
   if (!isObject(value) || value.type !== 'object') return false;
   return isObject(value.additionalProperties);
@@ -289,6 +309,22 @@ function nullableProviderNode(node: JsonObject): JsonObject {
   return output;
 }
 
+function inferredType(node: JsonObject): JsonValue {
+  if (isObject(node.properties) || 'additionalProperties' in node) return 'object';
+  if ('items' in node) return 'array';
+  if (Array.isArray(node.enum)) {
+    const types = new Set(node.enum.map((value) => (
+      value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
+    )));
+    if (types.size === 1) return [...types][0] as string;
+    if (types.size > 1 && types.has('null')) {
+      types.delete('null');
+      if (types.size === 1) return [([...types][0] as string), 'null'];
+    }
+  }
+  return 'string';
+}
+
 /**
  * Convert a contract schema to the strict subset accepted by Codex/OpenAI
  * structured outputs. The contract remains authoritative for validation; this
@@ -308,7 +344,9 @@ export function deriveCodexOutputSchema(schema: JsonObject): JsonObject {
     );
 
     for (const [key, child] of Object.entries(value)) {
-      if (CONDITIONAL_SCHEMA_KEYS.has(key) || key === 'required' || key === 'properties' || key === 'additionalProperties') {
+      if (CONDITIONAL_SCHEMA_KEYS.has(key)
+        || (key !== 'const' && !PROVIDER_SCHEMA_KEYS.has(key))
+        || key === 'required' || key === 'properties' || key === 'additionalProperties') {
         continue;
       }
       if (key === 'const') {
@@ -336,6 +374,14 @@ export function deriveCodexOutputSchema(schema: JsonObject): JsonObject {
     } else if (value.type === 'object' || isObject(value.additionalProperties)) {
       output.additionalProperties = false;
     }
+
+    if (output.type === 'array') {
+      // Codex rejects arrays without a typed items schema. Tuple schemas and
+      // unconstrained arrays are contract-valid but need a provider fallback.
+      if (!isObject(output.items)) output.items = { type: 'string' };
+      else if (!('type' in output.items)) output.items.type = inferredType(output.items);
+    }
+    if (!('type' in output)) output.type = inferredType(output);
 
     return optional ? nullableProviderNode(output) : output;
   };
@@ -715,7 +761,7 @@ function stderrTail(value: string): string {
 }
 
 /** Run a single vision call, or return its argv when dryRun is set. */
-export async function runVisionCall(
+async function runVisionCallOnce(
   entry: VisionMediaEntry,
   options: VisionEngineOptions = {},
 ): Promise<VisionResult | VisionDryRun> {
@@ -786,7 +832,12 @@ export async function runVisionCall(
       const err = stderr.join('');
       if (code !== 0) {
         if (built.outputSchemaPath && /\bschema\b/i.test(`${err}\n${out}`)) {
-          process.stderr.write('  Taste provider rejected --output-schema; retrying with inline schema.\n');
+          const schemaState = options.outputSchemaState;
+          if (schemaState) schemaState.rejected = true;
+          if (!schemaState || !schemaState.noticePrinted) {
+            if (schemaState) schemaState.noticePrinted = true;
+            process.stderr.write('  Taste provider rejected --output-schema; retrying with inline schema.\n');
+          }
           void runVisionCall(entry, { ...options, noOutputSchema: true }).then((fallback) => {
             if ('dryRun' in fallback) {
               finish(failure('spawn', resolved.label, built.mediaKind, 'inline schema fallback did not run'));
@@ -848,6 +899,35 @@ export async function runVisionCall(
   });
 }
 
+/**
+ * Run one vision call, serializing the first provider-schema probe within a
+ * shared run. This prevents a concurrent batch from starting several calls
+ * with a schema the provider has already rejected.
+ */
+export async function runVisionCall(
+  entry: VisionMediaEntry,
+  options: VisionEngineOptions = {},
+): Promise<VisionResult | VisionDryRun> {
+  const schemaState = options.outputSchemaState;
+  if (!schemaState || options.noOutputSchema) return runVisionCallOnce(entry, options);
+
+  if (schemaState.schemaProbe) {
+    await schemaState.schemaProbe;
+    return runVisionCallOnce(
+      entry,
+      schemaState.rejected ? { ...options, noOutputSchema: true } : options,
+    );
+  }
+
+  let releaseProbe!: () => void;
+  schemaState.schemaProbe = new Promise<void>((resolve) => { releaseProbe = resolve; });
+  try {
+    return await runVisionCallOnce(entry, options);
+  } finally {
+    releaseProbe();
+  }
+}
+
 export const invokeVision = runVisionCall;
 export const tagVisionEntry = runVisionCall;
 export const classifyVision = runVisionCall;
@@ -857,7 +937,8 @@ export async function runVisionBatch(
   entries: VisionMediaEntry[],
   options: VisionEngineOptions = {},
 ): Promise<Array<VisionResult | VisionDryRun>> {
+  const outputSchemaState = options.outputSchemaState ?? { rejected: false, noticePrinted: false };
   const results: Array<VisionResult | VisionDryRun> = [];
-  for (const entry of entries) results.push(await runVisionCall(entry, options));
+  for (const entry of entries) results.push(await runVisionCall(entry, { ...options, outputSchemaState }));
   return results;
 }

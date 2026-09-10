@@ -164,6 +164,7 @@ test('classify-taste forwards model and effort to the vision engine profile', as
     }),
   });
   assert.equal(result.tagged, 1);
+  assert.equal(result.schemaMode, 'active');
   assert.equal(profile?.model, 'claude-sonnet-4-5');
   assert.equal(profile?.effort, 'high');
 });
