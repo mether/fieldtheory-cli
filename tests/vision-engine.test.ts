@@ -163,6 +163,15 @@ test('still argv carries exactly one image path and required system/schema argum
   assert.equal(built.cwd, '/tmp/media');
 });
 
+test('repair feedback is appended to the vision prompt', () => {
+  const contract = loadTasteContract(fixturePath);
+  const built = buildVisionArgv(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex', repairError: 'Your previous record was rejected: $.subtype is required.' },
+  );
+  assert.match(built.prompt, /Your previous record was rejected: \$\.subtype is required\./);
+});
+
 test('claude argv strips the interactive environment for headless calls', () => {
   const argv = claudeArgv('tag this image', '{}');
   for (const flag of [

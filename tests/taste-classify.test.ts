@@ -53,11 +53,11 @@ class FakeStore {
   failures = new Map<string, number>();
   unknown: string[] = [];
   costs: number[] = [];
-  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown }[] = [];
+  results: { key: string; outcome: string; costUsd?: number | null; detail?: string | null; usage?: unknown; repairAttempts?: number }[] = [];
   async allRows(): Promise<Record<string, unknown>[]> { return this.rows; }
   appendAttempt(key: string): void { this.attempts.push(key); }
-  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown): void {
-    this.results.push({ key, outcome, costUsd, detail, usage });
+  appendResult(key: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: unknown, repairAttempts?: number): void {
+    this.results.push({ key, outcome, costUsd, detail, usage, repairAttempts });
     if (outcome.startsWith('failed:')) this.failures.set(key, (this.failures.get(key) ?? 0) + 1);
   }
   reconcileAttempts(): { outcomeUnknown: string[]; failureCounts: Map<string, number> } {
@@ -228,6 +228,119 @@ test('classify propagates provider usage and cost source to the row and attempts
   assert.deepEqual(store.rows[0]?.usage, usage);
   assert.equal(store.rows[0]?.cost_source, 'derived');
   assert.deepEqual(store.results[0]?.usage, usage);
+});
+
+test('invalid records get one repair retry and aggregate cost, usage, and metadata', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  const usage = (inputTokens: number) => ({
+    inputTokens,
+    cachedInputTokens: 2,
+    cacheWriteInputTokens: 1,
+    outputTokens: 3,
+    reasoningOutputTokens: 4,
+  });
+  let calls = 0;
+  const profiles: Record<string, unknown>[] = [];
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    contract: {
+      hashes: { vocabulary_sha256: 'v1', prompt_sha256: 'p1' },
+      validateRecord(record: unknown): Record<string, unknown> {
+        if (!record || typeof record !== 'object' || (record as Record<string, unknown>).valid !== true) {
+          throw new Error('$.surface_type is required');
+        }
+        return record as Record<string, unknown>;
+      },
+    },
+    engine: async (_entry, options) => {
+      profiles.push(options);
+      calls += 1;
+      if (calls === 1) return { ok: true, record: { valid: false }, costUsd: 0.1, usage: usage(10) };
+      return { ok: true, record: { valid: true, surface_type: 'other' }, costUsd: 0.2, usage: usage(20) };
+    },
+  }));
+  assert.equal(result.tagged, 1);
+  assert.equal(calls, 2);
+  assert.equal(result.costUsd, 0.3);
+  assert.equal(result.inputTokens, 30);
+  assert.equal(result.cachedInputTokens, 4);
+  assert.equal(result.outputTokens, 6);
+  assert.equal(profiles[0]?.repairError, undefined);
+  assert.match(String(profiles[1]?.repairError), /Your previous record was rejected: \$\.surface_type is required\./);
+  assert.equal(store.results[0]?.outcome, 'succeeded');
+  assert.equal(store.results[0]?.costUsd, 0.3);
+  assert.equal(store.results[0]?.repairAttempts, 1);
+  assert.deepEqual(store.results[0]?.usage, {
+    inputTokens: 30,
+    cachedInputTokens: 4,
+    cacheWriteInputTokens: 2,
+    outputTokens: 6,
+    reasoningOutputTokens: 8,
+  });
+  assert.equal(JSON.parse(String(store.rows[0]?.record_json)).repair_attempts, 1);
+  assert.equal(store.rows[0]?.repair_attempts, 1);
+});
+
+test('a second invalid record stays failed:invalid with the second error', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => {
+      calls += 1;
+      return { ok: false, failure: 'invalid', error: `validation-${calls}`, costUsd: calls / 10 };
+    },
+  }));
+  assert.equal(calls, 2);
+  assert.equal(result.failed, 1);
+  assert.equal(result.costUsd, 0.3);
+  assert.equal(store.results.length, 1);
+  assert.equal(store.results[0]?.outcome, 'failed:invalid');
+  assert.equal(store.results[0]?.detail, 'validation-2');
+  assert.equal(store.results[0]?.costUsd, 0.3);
+  assert.equal(store.results[0]?.repairAttempts, 1);
+});
+
+test('non-invalid failures do not trigger repair', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    engine: async () => {
+      calls += 1;
+      return { ok: false, failure: 'limit', error: 'provider limit', costUsd: 0.2 };
+    },
+  }));
+  assert.equal(calls, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(result.costUsd, 0.2);
+  assert.equal(store.results[0]?.outcome, 'failed:limit');
+  assert.equal(store.results[0]?.repairAttempts, 0);
+});
+
+test('repair can be disabled for invalid records', async () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const store = new FakeStore();
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store,
+    repair: false,
+    engine: async () => {
+      calls += 1;
+      return { ok: false, failure: 'invalid', error: 'bad record', costUsd: 0.1 };
+    },
+  }));
+  assert.equal(calls, 1);
+  assert.equal(result.failed, 1);
+  assert.equal(store.results[0]?.outcome, 'failed:invalid');
+  assert.equal(store.results[0]?.repairAttempts, 0);
 });
 
 test('committed skip list excludes a path and reports skipped count', () => {

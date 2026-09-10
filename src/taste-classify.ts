@@ -172,7 +172,7 @@ interface CandidateManifest {
 interface StorePort {
   upsertRows?: (rows: TasteRowInput[], options?: Record<string, unknown>) => Promise<unknown> | unknown;
   appendAttempt?: (assetKey: string, hashes: Record<string, string | null>) => Promise<void> | void;
-  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: VisionUsage | null) => Promise<void> | void;
+  appendResult?: (assetKey: string, outcome: string, costUsd?: number | null, detail?: string | null, usage?: VisionUsage | null, repairAttempts?: number) => Promise<void> | void;
   reconcileAttempts?: () => Promise<AttemptsReconciliation> | AttemptsReconciliation;
   allRows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
   rows?: () => Promise<ExistingTasteRow[]> | ExistingTasteRow[];
@@ -220,6 +220,8 @@ export interface TasteClassifyOptions extends BuildWorklistOptions {
   clock?: () => number;
   maxAssets?: number;
   maxCostUsd?: number;
+  /** Retry one vision call after a contract validation failure (default: true). */
+  repair?: boolean;
   dryRun?: boolean;
   /** Override the committed list in tests or an embedding CLI. */
   skipListPath?: string;
@@ -279,9 +281,15 @@ export function resolveTasteProfile(options: Pick<TasteClassifyOptions, 'engine'
   const objectEngine = options.engine && typeof options.engine === 'object' && 'name' in options.engine
     ? cleanTasteSetting((options.engine as ResolvedEngine).name)
     : undefined;
+  const objectModel = options.engine && typeof options.engine === 'object' && 'model' in options.engine
+    ? cleanTasteSetting((options.engine as ResolvedEngine).model)
+    : undefined;
+  const objectEffort = options.engine && typeof options.engine === 'object' && 'effort' in options.engine
+    ? cleanTasteSetting((options.engine as ResolvedEngine).effort)
+    : undefined;
   const engine = optionEngine ?? objectEngine ?? cleanTasteSetting(process.env.FT_TASTE_ENGINE) ?? DEFAULT_TASTE_ENGINE;
-  const model = cleanTasteSetting(options.model) ?? cleanTasteSetting(process.env.FT_TASTE_MODEL) ?? DEFAULT_TASTE_MODEL;
-  const effort = cleanTasteSetting(options.effort) ?? cleanTasteSetting(process.env.FT_TASTE_EFFORT) ?? DEFAULT_TASTE_EFFORT;
+  const model = cleanTasteSetting(options.model) ?? objectModel ?? cleanTasteSetting(process.env.FT_TASTE_MODEL) ?? DEFAULT_TASTE_MODEL;
+  const effort = cleanTasteSetting(options.effort) ?? objectEffort ?? cleanTasteSetting(process.env.FT_TASTE_EFFORT) ?? DEFAULT_TASTE_EFFORT;
   return { engine, model, effort, label: `${engine}/${model}/effort=${effort}` };
 }
 
@@ -697,6 +705,38 @@ function normalizeUsage(value: unknown): VisionUsage | undefined {
   };
 }
 
+function addUsage(total: VisionUsage, next?: VisionUsage): void {
+  if (!next) return;
+  total.inputTokens += next.inputTokens;
+  total.cachedInputTokens += next.cachedInputTokens;
+  total.cacheWriteInputTokens += next.cacheWriteInputTokens;
+  total.outputTokens += next.outputTokens;
+  total.reasoningOutputTokens += next.reasoningOutputTokens;
+}
+
+function emptyUsage(): VisionUsage {
+  return {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    cacheWriteInputTokens: 0,
+    outputTokens: 0,
+    reasoningOutputTokens: 0,
+  };
+}
+
+function hasUsage(usage: VisionUsage): boolean {
+  return Object.values(usage).some((value) => value > 0);
+}
+
+function repairEnabled(options: TasteClassifyOptions): boolean {
+  return options.repair !== false && process.env.FT_TASTE_NO_REPAIR !== '1';
+}
+
+function repairPrompt(error: string): string {
+  const clipped = error.slice(0, 500);
+  return `Your previous record was rejected: ${clipped}. Return a corrected record that satisfies every rule.`;
+}
+
 function engineRunnerOf(engine: TasteClassifyOptions['engine']): EngineRunner {
   if (typeof engine === 'function') return engine;
   if (engine && typeof engine === 'object') {
@@ -867,10 +907,17 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       break;
     }
     processed += 1;
-    const fail = async (failureClass: string, detail: string, costUsd = 0, usage?: VisionUsage): Promise<void> => {
+    const fail = async (
+      failureClass: string,
+      detail: string,
+      costUsd = 0,
+      usage?: VisionUsage,
+      repairAttempts = 0,
+      statsAlreadyCounted = false,
+    ): Promise<void> => {
       summary.failed += 1;
-      summary.costUsd += costUsd;
-      if (usage) {
+      if (!statsAlreadyCounted) summary.costUsd = Number((summary.costUsd + costUsd).toFixed(12));
+      if (usage && !statsAlreadyCounted) {
         summary.inputTokens += usage.inputTokens;
         summary.cachedInputTokens += usage.cachedInputTokens;
         summary.outputTokens += usage.outputTokens;
@@ -881,7 +928,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
       const outcome = `failed:${failureClass}`;
       attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
-      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage));
+      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage, repairAttempts));
       process.stderr.write(`  ✗ ${entry.assetKey} ${outcome}: ${lineDetail}\n`);
     };
     await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
@@ -919,39 +966,80 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           image_path: posterPath,
         };
       }
-      const result = normalizeEngineResult(await runEngine(engineEntry, {
+      const baseEngineOptions = {
         contract,
         model: profile.model,
         effort: profile.effort,
         engine: profile.engine,
-      }));
-      summary.costUsd += result.costUsd;
-      if (!result.ok || !result.record) {
-        await fail(result.failure ?? 'spawn', result.error ?? 'vision call failed', 0, result.usage);
-      } else {
-        let record = result.record;
+      };
+      let result: NormalizedEngineResult = { ok: false, costUsd: 0, failure: 'invalid', error: 'vision call failed' };
+      let record: JsonObject | undefined;
+      let validationError: string | undefined;
+      let repairAttempts = 0;
+      let totalCostUsd = 0;
+      const totalUsage = emptyUsage();
+      let sawUsage = false;
+      while (true) {
+        result = normalizeEngineResult(await runEngine(engineEntry, {
+          ...baseEngineOptions,
+          ...(validationError ? { repairError: repairPrompt(validationError) } : {}),
+        }));
+        totalCostUsd = Number((totalCostUsd + result.costUsd).toFixed(12));
+        sawUsage = sawUsage || Boolean(result.usage);
+        addUsage(totalUsage, result.usage);
+
+        if (!result.ok || !result.record) {
+          if (result.failure === 'invalid' && repairEnabled(options) && repairAttempts === 0) {
+            repairAttempts = 1;
+            validationError = result.error ?? 'vision call returned an invalid record';
+            continue;
+          }
+          break;
+        }
+
+        record = result.record;
         if (isValidationCapable(contract)) {
           try {
             record = contract.validateRecord(record, entry.mediaKind);
           } catch (error) {
-            await fail('invalid', (error as Error).message, 0, result.usage);
-            if (streak >= FAILURE_CIRCUIT) {
-              summary.stopReason = 'circuit';
-              summary.exitCode = 1;
-              summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
-              summary.lastError = (error as Error).message;
-              stopped = true;
-              break;
+            if (repairEnabled(options) && repairAttempts === 0) {
+              repairAttempts = 1;
+              validationError = (error as Error).message;
+              continue;
             }
-            continue;
+            result = {
+              ...result,
+              ok: false,
+              failure: 'invalid',
+              error: (error as Error).message,
+            };
+            break;
           }
         }
-        if (result.usage) {
-          summary.inputTokens += result.usage.inputTokens;
-          summary.cachedInputTokens += result.usage.cachedInputTokens;
-          summary.outputTokens += result.usage.outputTokens;
-        }
-        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', result.costUsd, null, result.usage));
+        break;
+      }
+
+      const usage = sawUsage || hasUsage(totalUsage) ? totalUsage : undefined;
+      summary.costUsd = Number((summary.costUsd + totalCostUsd).toFixed(12));
+      if (usage) {
+        summary.inputTokens += usage.inputTokens;
+        summary.cachedInputTokens += usage.cachedInputTokens;
+        summary.outputTokens += usage.outputTokens;
+      }
+      if (!result.ok || !record) {
+        await fail(
+          result.failure ?? 'spawn',
+          result.error ?? 'vision call failed',
+          totalCostUsd,
+          usage,
+          repairAttempts,
+          true,
+        );
+      } else {
+        const storedRecord = repairAttempts > 0
+          ? { ...record, repair_attempts: repairAttempts }
+          : record;
+        await Promise.resolve(store.appendResult?.(entry.assetKey, 'succeeded', totalCostUsd, null, usage, repairAttempts));
         const row: TasteRowInput = {
           asset_key: entry.assetKey,
           bookmark_id: entry.bookmarkId,
@@ -961,15 +1049,16 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           media_kind: entry.mediaKind,
           cover_of: entry.coverOf ?? null,
           pending_mp4: entry.pendingMp4 ? 1 : null,
-          record_json: JSON.stringify(record),
+          record_json: JSON.stringify(storedRecord),
           vocabulary_sha256: vocabularyHash,
           prompt_sha256: promptHash,
           lineage: 'arrival',
-          engine: result.engine ?? profile.label,
+          engine: result.engine && result.engine !== profile.engine ? result.engine : profile.label,
           model: profile.model,
-          cost_usd: result.costUsd,
-          usage: result.usage ?? null,
+          cost_usd: totalCostUsd,
+          usage: usage ?? null,
           cost_source: result.costSource ?? null,
+          ...(repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
           tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
         };
         try {

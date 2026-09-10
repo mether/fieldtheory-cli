@@ -138,6 +138,23 @@ test('export then import reproduces every taste row', async () => {
   } finally { await finish(saved); }
 });
 
+test('repair metadata survives stored rows, exports, and result logs', async () => {
+  const saved = process.env.FT_DATA_DIR;
+  const dir = await isolated();
+  try {
+    await upsertRows([{ ...row('repaired'), repair_attempts: 1 }], { threshold: 1 });
+    const exportPath = path.join(dir, 'repaired.jsonl');
+    assert.equal(await exportJsonl(exportPath), 1);
+    const exported = JSON.parse((await fs.promises.readFile(exportPath, 'utf8')).trim()) as Record<string, unknown>;
+    assert.equal(exported.repair_attempts, 1);
+    assert.equal((JSON.parse(String(exported.record_json)) as Record<string, unknown>).repair_attempts, 1);
+    appendAttempt('repaired', { vocabulary_sha256: 'v1', prompt_sha256: 'p1' });
+    appendResult('repaired', 'succeeded', 0.2, null, undefined, 1);
+    const resultLine = fs.readFileSync(tasteAttemptsPath(), 'utf8').trim().split(/\r?\n/).at(-1);
+    assert.equal(JSON.parse(String(resultLine)).repair_attempts, 1);
+  } finally { await finish(saved); }
+});
+
 test('batch saves happen at twenty-five rows or after the timer interval', async () => {
   const saved = process.env.FT_DATA_DIR;
   await isolated();

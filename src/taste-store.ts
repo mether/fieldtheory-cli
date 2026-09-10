@@ -25,6 +25,7 @@ export interface TasteRow {
   tagged_at: string | null;
   usage: VisionUsage | null;
   cost_source: string | null;
+  repair_attempts?: number | null;
 }
 
 export type TasteRowInput = Partial<TasteRow> & Record<string, unknown>;
@@ -86,6 +87,11 @@ function numberValue(value: unknown): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function repairAttemptsValue(value: unknown): number | null {
+  const parsed = numberValue(value);
+  return parsed != null && Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function usageValue(value: unknown): VisionUsage | null {
   if (value == null || value === '') return null;
   let parsed: unknown = value;
@@ -118,6 +124,29 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
   else if (record && typeof record === 'object') recordJson = JSON.stringify(record);
   else throw new Error(`Taste row ${assetKey} is missing record_json.`);
 
+  let repairAttempts = repairAttemptsValue(input.repair_attempts ?? input.repairAttempts);
+  if (repairAttempts == null) {
+    try {
+      const parsed = JSON.parse(recordJson) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        repairAttempts = repairAttemptsValue((parsed as Record<string, unknown>).repair_attempts);
+      }
+    } catch {
+      // record_json validation is intentionally left to the existing import path.
+    }
+  }
+  if (repairAttempts != null && repairAttempts > 0) {
+    try {
+      const parsed = JSON.parse(recordJson) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        (parsed as Record<string, unknown>).repair_attempts = repairAttempts;
+        recordJson = JSON.stringify(parsed);
+      }
+    } catch {
+      // Preserve the caller's record_json when it is not parseable.
+    }
+  }
+
   const taggedAt = stringValue(pick(input, 'tagged_at', 'taggedAt')) ?? new Date(clock()).toISOString();
   return {
     asset_key: assetKey,
@@ -138,6 +167,7 @@ function normalizeRow(input: TasteRowInput, clock: () => number): TasteRow {
     tagged_at: taggedAt,
     usage: usageValue(input.usage),
     cost_source: stringValue(input.cost_source ?? input.costSource),
+    repair_attempts: repairAttempts,
   };
 }
 
@@ -348,6 +378,16 @@ function mapTasteRows(values: unknown[][]): TasteRow[] {
     tagged_at: stringValue(row[15]),
     usage: usageValue(row[16]),
     cost_source: stringValue(row[17]),
+    repair_attempts: (() => {
+      try {
+        const parsed = JSON.parse(String(row[8] ?? '')) as unknown;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? repairAttemptsValue((parsed as Record<string, unknown>).repair_attempts)
+          : null;
+      } catch {
+        return null;
+      }
+    })(),
   }));
 }
 
@@ -449,6 +489,7 @@ export function appendResult(
   costUsd?: number | null,
   detail?: string | null | VisionUsage,
   usage?: VisionUsage | null,
+  repairAttempts?: number,
 ): void {
   const detailValue = typeof detail === 'string' || detail == null ? detail : null;
   const usageValueForLine = usage ?? (detail && typeof detail === 'object' ? detail : null);
@@ -461,6 +502,7 @@ export function appendResult(
     ...(outcome.startsWith('failed:') || detailValue != null
       ? { detail: String(detailValue ?? 'unknown failure').slice(0, 500) }
       : {}),
+    ...(repairAttempts && repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
     timestamp: new Date(configuredNow()).toISOString(),
   };
   const filePath = tasteAttemptsPath();

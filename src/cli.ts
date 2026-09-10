@@ -928,6 +928,7 @@ export function buildCli() {
     .option('--yes', 'Skip confirmation prompts', false)
     .option('--classify', 'Classify categories and domains, then run the taste vision pass after syncing media', false)
     .option('--no-taste', 'Skip the taste vision pass (category and domain classification still run)')
+    .option('--no-repair', 'Disable one-run taste repair retries after contract validation failures')
     .option('--no-media', 'Skip downloading media assets after syncing (default: media is downloaded)')
     .option('--media-max-bytes <n>', 'Per-asset byte limit for media downloads (default: 200 MB)', (v: string) => Number(v), DEFAULT_MEDIA_MAX_BYTES)
     .option('--skip-profile-images', 'Skip downloading author profile images', false)
@@ -1108,6 +1109,7 @@ export function buildCli() {
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
+                ...(options.repair === false ? { repair: false } : {}),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1265,6 +1267,7 @@ export function buildCli() {
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
+                ...(options.repair === false ? { repair: false } : {}),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1524,6 +1527,7 @@ export function buildCli() {
     .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
+    .option('--no-repair', 'Disable one-run repair retry after contract validation failures')
     .option('--include-video', 'Include downloaded video clips (default: stills only)', false)
     .addOption(new Option('--engine <name>', 'Taste vision engine (default: codex)'))
     .action(safe(async (options) => {
@@ -1547,6 +1551,7 @@ export function buildCli() {
         ...(options.retagStale ? { retagStale: true } : {}),
         ...(options.retagLegacy ? { retagLegacy: true } : {}),
         ...(options.retryUnknown ? { retryUnknown: true } : {}),
+        ...(options.repair === false ? { repair: false } : {}),
         ...(options.includeVideo ? { includeVideo: true } : {}),
         ...(options.engine ? { engine: String(options.engine) } : {}),
         ...(model ? { model } : {}),

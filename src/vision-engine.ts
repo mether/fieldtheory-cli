@@ -103,6 +103,8 @@ export interface VisionEngineOptions {
   spawnImpl?: VisionSpawn;
   /** Backwards-compatible spelling for callers that name the seam directly. */
   spawn?: VisionSpawn;
+  /** Validation feedback for one repair retry, appended to the model prompt. */
+  repairError?: string;
   dryRun?: boolean;
 }
 
@@ -232,6 +234,7 @@ export function buildVisionPrompt(
     contract.prompt.trim(),
     read,
     `Advisory caption (the pixels win if it disagrees): ${captionOf(entry)}`,
+    ...(options.repairError ? [options.repairError] : []),
   ].filter(Boolean).join('\n\n');
 }
 
