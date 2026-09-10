@@ -228,6 +228,8 @@ export interface TasteClassifyOptions extends BuildWorklistOptions {
   clock?: () => number;
   maxAssets?: number;
   maxCostUsd?: number;
+  /** Maximum number of concurrent vision calls (default: 1). */
+  concurrency?: number;
   /** Retry one vision call after a contract validation failure (default: true). */
   repair?: boolean;
   dryRun?: boolean;
@@ -779,6 +781,15 @@ function finiteLimit(value: number | undefined, fallback: number): number {
   return value;
 }
 
+function tasteConcurrency(value: number | undefined): number {
+  const raw = value == null ? process.env.FT_TASTE_CONCURRENCY : undefined;
+  const parsed = value ?? (raw == null || raw.trim() === '' ? 1 : Number(raw));
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error('Taste concurrency must be a positive integer.');
+  }
+  return parsed;
+}
+
 async function readSkipList(filePath: string): Promise<TasteSkipEntry[]> {
   try {
     const parsed = await readJson<unknown>(filePath);
@@ -803,7 +814,28 @@ function summaryCounts(worklist: WorklistResult): WorklistCounts {
   return { ...worklist.counts };
 }
 
-/** Run the sequential, durable arrival-time tagging loop. */
+interface TasteWriteQueue {
+  enqueue: (operation: () => Promise<unknown> | unknown) => Promise<void>;
+  flush: () => Promise<void>;
+}
+
+function createTasteWriteQueue(): TasteWriteQueue {
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    enqueue(operation) {
+      const next = tail.then(async () => { await operation(); });
+      // Keep the queue moving after a failed write; the operation that asked
+      // for the write still receives the rejection from its own `next`.
+      tail = next.catch(() => undefined);
+      return next;
+    },
+    async flush() {
+      await tail;
+    },
+  };
+}
+
+/** Run the bounded, durable arrival-time tagging loop. */
 export async function runTasteClassify(options: TasteClassifyOptions = {}): Promise<TasteClassifySummary> {
   const input = await resolveInput(options);
   const contract = await loadContract(options);
@@ -872,6 +904,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   const unknown = unknownKeys.size;
   const maxAssets = finiteLimit(options.maxAssets, DEFAULT_MAX_ASSETS);
   const maxCostUsd = finiteLimit(options.maxCostUsd, DEFAULT_MAX_COST_USD);
+  const concurrency = tasteConcurrency(options.concurrency);
   if (options.limit != null) candidates = candidates.slice(0, finiteLimit(options.limit, 0));
 
   const summary: TasteClassifySummary = {
@@ -900,49 +933,64 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
 
   const runEngine = engineRunnerOf(options.engine);
   const runFrames = framesRunnerOf(options.frames);
+  const writes = createTasteWriteQueue();
   const attemptedFailures = new Map<string, { path: string; reason: string }>();
   let streak = 0;
-  let processed = 0;
+  let circuitIndex: number | undefined;
+  let nextCandidate = 0;
+  let startedAssets = 0;
   let stopped = false;
 
-  for (const entry of candidates) {
-    if (processed >= maxAssets) {
-      summary.stopReason = 'max_assets';
-      stopped = true;
-      break;
-    }
-    if (summary.costUsd >= maxCostUsd) {
-      summary.stopReason = 'max_cost';
-      stopped = true;
-      break;
-    }
-    processed += 1;
-    const fail = async (
-      failureClass: string,
-      detail: string,
-      costUsd = 0,
-      usage?: VisionUsage,
-      repairAttempts = 0,
-      statsAlreadyCounted = false,
-      repairReason?: string,
-    ): Promise<void> => {
-      summary.failed += 1;
-      if (!statsAlreadyCounted) summary.costUsd = Number((summary.costUsd + costUsd).toFixed(12));
-      if (usage && !statsAlreadyCounted) {
-        summary.inputTokens += usage.inputTokens;
-        summary.cachedInputTokens += usage.cachedInputTokens;
-        summary.outputTokens += usage.outputTokens;
-      }
-      streak += 1;
-      summary.failureStreak = streak;
-      const clippedDetail = detail.slice(0, 500);
-      const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
-      const outcome = `failed:${failureClass}`;
-      attemptedFailures.set(entry.assetKey, { path: entry.localPath, reason: detail });
-      await Promise.resolve(store.appendResult?.(entry.assetKey, outcome, costUsd, clippedDetail, usage, repairAttempts, repairReason));
-      process.stderr.write(`  ✗ ${entry.assetKey} ${outcome}: ${lineDetail}\n`);
+  type AssetOutcome = {
+    entry: TasteWorklistEntry;
+    status: 'tagged' | 'failed';
+    costUsd: number;
+    resultCostUsd: number;
+    usage?: VisionUsage;
+    repairAttempts: number;
+    repairReason?: string;
+    failureClass?: string;
+    detail?: string;
+    persist: () => Promise<void>;
+  };
+
+  const appendFailure = (
+    entry: TasteWorklistEntry,
+    failureClass: string,
+    detail: string,
+    costUsd = 0,
+    usage?: VisionUsage,
+    repairAttempts = 0,
+    repairReason?: string,
+    resultCostUsd = costUsd,
+  ): AssetOutcome => {
+    const clippedDetail = detail.slice(0, 500);
+    return {
+      entry,
+      status: 'failed',
+      costUsd,
+      resultCostUsd,
+      usage,
+      repairAttempts,
+      repairReason,
+      failureClass,
+      detail,
+      persist: async () => {
+        await writes.enqueue(() => store.appendResult?.(
+          entry.assetKey,
+          `failed:${failureClass}`,
+          resultCostUsd,
+          clippedDetail,
+          usage,
+          repairAttempts,
+          repairReason,
+        ));
+      },
     };
-    await Promise.resolve(store.appendAttempt?.(entry.assetKey, {
+  };
+
+  const runAsset = async (entry: TasteWorklistEntry): Promise<AssetOutcome> => {
+    await writes.enqueue(() => store.appendAttempt?.(entry.assetKey, {
       ...(vocabularyHash != null ? { vocabulary_sha256: vocabularyHash } : {}),
       ...(promptHash != null ? { prompt_sha256: promptHash } : {}),
     }));
@@ -956,16 +1004,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
         const montagePath = frameObject?.montagePath ?? frameObject?.montage;
         const frameOk = Boolean(frameObject) && (frameObject.status === 'ok' || (!frameObject.status && posterPath && montagePath));
         if (!frameOk) {
-          await fail('frames', frameObject?.error ?? 'frame extraction failed');
-          if (streak >= FAILURE_CIRCUIT) {
-            summary.stopReason = 'circuit';
-            summary.exitCode = 1;
-            summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
-            summary.lastError = frameObject?.error ?? 'frame extraction failed';
-            stopped = true;
-            break;
-          }
-          continue;
+          return appendFailure(entry, 'frames', frameObject?.error ?? 'frame extraction failed');
         }
         engineEntry = {
           ...engineEntry,
@@ -1034,111 +1073,198 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       }
 
       const usage = sawUsage || hasUsage(totalUsage) ? totalUsage : undefined;
-      summary.costUsd = Number((summary.costUsd + totalCostUsd).toFixed(12));
-      if (usage) {
-        summary.inputTokens += usage.inputTokens;
-        summary.cachedInputTokens += usage.cachedInputTokens;
-        summary.outputTokens += usage.outputTokens;
-      }
       if (!result.ok || !record) {
-        await fail(
+        return appendFailure(
+          entry,
           result.failure ?? 'spawn',
           result.error ?? 'vision call failed',
           totalCostUsd,
           usage,
           repairAttempts,
-          true,
           repairReason,
         );
-      } else {
-        const storedRepairReason = repairAttempts > 0
-          ? (repairReason ?? 'unknown validation failure').slice(0, 500)
-          : undefined;
-        const storedRecord = repairAttempts > 0
-          ? { ...record, repair_attempts: repairAttempts, repair_reason: storedRepairReason }
-          : record;
-        await Promise.resolve(store.appendResult?.(
-          entry.assetKey,
-          'succeeded',
-          totalCostUsd,
-          null,
-          usage,
-          repairAttempts,
-          storedRepairReason,
-        ));
-        const row: TasteRowInput = {
-          asset_key: entry.assetKey,
-          bookmark_id: entry.bookmarkId,
-          tweet_id: entry.tweetId,
-          source_url: entry.sourceUrl,
-          local_path: entry.localPath,
-          media_kind: entry.mediaKind,
-          cover_of: entry.coverOf ?? null,
-          pending_mp4: entry.pendingMp4 ? 1 : null,
-          record_json: JSON.stringify(storedRecord),
-          vocabulary_sha256: vocabularyHash,
-          prompt_sha256: promptHash,
-          lineage: 'arrival',
-          engine: result.engine && result.engine !== profile.engine ? result.engine : profile.label,
-          model: profile.model,
-          cost_usd: totalCostUsd,
-          usage: usage ?? null,
-          cost_source: result.costSource ?? null,
-          ...(repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
-          ...(storedRepairReason ? { repair_reason: storedRepairReason } : {}),
-          tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
-        };
-        try {
-          await Promise.resolve(store.upsertRows?.([row], options as unknown as Record<string, unknown>));
-        } catch (error) {
-          // The paid call is already recorded as succeeded.  Keep the failure
-          // visible so the untagged row is retried next run, but don't append a
-          // second result line that would hide the successful provider outcome.
-          await fail('spawn', `taste row save failed: ${(error as Error).message}`);
-          if (streak >= FAILURE_CIRCUIT) {
-            summary.stopReason = 'circuit';
-            summary.exitCode = 1;
-            summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
-            summary.lastError = (error as Error).message;
-            stopped = true;
-            break;
-          }
-          continue;
-        }
-        if (repairAttempts > 0) {
-          summary.repaired += 1;
-          const lineDetail = (storedRepairReason ?? 'unknown validation failure').replace(/\s+/g, ' ').trim();
-          process.stderr.write(`  ↻ ${entry.assetKey} repaired: ${lineDetail}\n`);
-        }
-        summary.tagged += 1;
-        streak = 0;
-        summary.failureStreak = 0;
       }
-    } catch (error) {
-      await fail('spawn', error instanceof Error ? error.message : String(error));
-    }
 
+      const storedRepairReason = repairAttempts > 0
+        ? (repairReason ?? 'unknown validation failure').slice(0, 500)
+        : undefined;
+      const storedRecord = repairAttempts > 0
+        ? { ...record, repair_attempts: repairAttempts, repair_reason: storedRepairReason }
+        : record;
+      const row: TasteRowInput = {
+        asset_key: entry.assetKey,
+        bookmark_id: entry.bookmarkId,
+        tweet_id: entry.tweetId,
+        source_url: entry.sourceUrl,
+        local_path: entry.localPath,
+        media_kind: entry.mediaKind,
+        cover_of: entry.coverOf ?? null,
+        pending_mp4: entry.pendingMp4 ? 1 : null,
+        record_json: JSON.stringify(storedRecord),
+        vocabulary_sha256: vocabularyHash,
+        prompt_sha256: promptHash,
+        lineage: 'arrival',
+        engine: result.engine && result.engine !== profile.engine ? result.engine : profile.label,
+        model: profile.model,
+        cost_usd: totalCostUsd,
+        usage: usage ?? null,
+        cost_source: result.costSource ?? null,
+        ...(repairAttempts > 0 ? { repair_attempts: repairAttempts } : {}),
+        ...(storedRepairReason ? { repair_reason: storedRepairReason } : {}),
+        tagged_at: new Date((options.clock ?? (() => Date.now()))()).toISOString(),
+      };
+      let outcome: AssetOutcome;
+      outcome = {
+        entry,
+        status: 'tagged',
+        costUsd: totalCostUsd,
+        resultCostUsd: totalCostUsd,
+        usage,
+        repairAttempts,
+        repairReason: storedRepairReason,
+        persist: async () => {
+          try {
+            await writes.enqueue(() => store.appendResult?.(
+              entry.assetKey,
+              'succeeded',
+              totalCostUsd,
+              null,
+              usage,
+              repairAttempts,
+              storedRepairReason,
+            ));
+            await writes.enqueue(() => store.upsertRows?.([row], options as unknown as Record<string, unknown>));
+          } catch (error) {
+            // The paid call is already recorded as succeeded. Keep the save
+            // failure visible so the untagged row is retried next run.
+            outcome.status = 'failed';
+            outcome.resultCostUsd = 0;
+            outcome.failureClass = 'spawn';
+            outcome.detail = `taste row save failed: ${(error as Error).message}`;
+            await appendFailure(entry, 'spawn', outcome.detail).persist();
+          }
+        },
+      };
+      return outcome;
+    } catch (error) {
+      return appendFailure(entry, 'spawn', error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const applyOutcome = (index: number, outcome: AssetOutcome): void => {
+    // Workers may already have started a few assets when the ordered result
+    // stream trips the circuit. They still finish and persist their provider
+    // outcomes, but they are outside the sequential run's summary boundary.
+    if (circuitIndex != null && index > circuitIndex) return;
+    summary.costUsd = Number((summary.costUsd + outcome.costUsd).toFixed(12));
+    if (outcome.usage) {
+      summary.inputTokens += outcome.usage.inputTokens;
+      summary.cachedInputTokens += outcome.usage.cachedInputTokens;
+      summary.outputTokens += outcome.usage.outputTokens;
+    }
+    if (outcome.status === 'failed') {
+      summary.failed += 1;
+      streak += 1;
+      summary.failureStreak = streak;
+      const failureClass = outcome.failureClass ?? 'spawn';
+      const detail = outcome.detail ?? 'unknown failure';
+      const clippedDetail = detail.slice(0, 500);
+      const lineDetail = clippedDetail.replace(/\s+/g, ' ').trim() || 'unknown failure';
+      attemptedFailures.set(outcome.entry.assetKey, { path: outcome.entry.localPath, reason: detail });
+      process.stderr.write(`  ✗ ${outcome.entry.assetKey} failed:${failureClass}: ${lineDetail}\n`);
+    } else {
+      if (outcome.repairAttempts > 0) {
+        summary.repaired += 1;
+        const lineDetail = (outcome.repairReason ?? 'unknown validation failure').replace(/\s+/g, ' ').trim();
+        process.stderr.write(`  ↻ ${outcome.entry.assetKey} repaired: ${lineDetail}\n`);
+      }
+      summary.tagged += 1;
+      streak = 0;
+      summary.failureStreak = 0;
+    }
     if (streak >= FAILURE_CIRCUIT) {
       summary.stopReason = 'circuit';
       summary.exitCode = 1;
       summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
-      summary.lastError = attemptedFailures.get(entry.assetKey)?.reason;
+      summary.lastError = attemptedFailures.get(outcome.entry.assetKey)?.reason;
+      circuitIndex = index;
       stopped = true;
-      break;
     }
-    if (summary.costUsd >= maxCostUsd && processed < candidates.length) {
+  };
+
+  const pendingOutcomes = new Map<number, {
+    outcome: AssetOutcome;
+    resolve: () => void;
+    reject: (error: unknown) => void;
+  }>();
+  let nextOutcome = 0;
+  let drainingOutcomes = false;
+  const drainOutcomes = async (): Promise<void> => {
+    if (drainingOutcomes) return;
+    drainingOutcomes = true;
+    try {
+      while (pendingOutcomes.has(nextOutcome)) {
+        const index = nextOutcome;
+        const pending = pendingOutcomes.get(index);
+        if (!pending) break;
+        pendingOutcomes.delete(index);
+        nextOutcome += 1;
+        try {
+          await pending.outcome.persist();
+          applyOutcome(index, pending.outcome);
+          pending.resolve();
+        } catch (error) {
+          pending.reject(error);
+        }
+      }
+    } finally {
+      drainingOutcomes = false;
+      if (pendingOutcomes.has(nextOutcome)) void drainOutcomes();
+    }
+  };
+  const applyOutcomeInOrder = (index: number, outcome: AssetOutcome): Promise<void> => new Promise((resolve, reject) => {
+    pendingOutcomes.set(index, { outcome, resolve, reject });
+    void drainOutcomes();
+  });
+
+  const claimCandidate = (): { index: number; entry: TasteWorklistEntry } | undefined => {
+    if (stopped) return undefined;
+    if (nextCandidate >= candidates.length) return undefined;
+    if (startedAssets >= maxAssets) {
+      summary.stopReason = 'max_assets';
+      stopped = true;
+      return undefined;
+    }
+    if (summary.costUsd >= maxCostUsd) {
       summary.stopReason = 'max_cost';
       stopped = true;
-      break;
+      return undefined;
     }
-  }
+    const index = nextCandidate;
+    nextCandidate += 1;
+    startedAssets += 1;
+    return { index, entry: candidates[index] };
+  };
 
-  if (!stopped && processed >= maxAssets && processed < candidates.length) {
+  if (concurrency > 1) process.stderr.write(`  ${concurrency} in flight\n`);
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const claimed = claimCandidate();
+      if (!claimed) return;
+      const outcome = await runAsset(claimed.entry);
+      await applyOutcomeInOrder(claimed.index, outcome);
+    }
+  };
+  const workerCount = Math.min(concurrency, Math.max(candidates.length, 1));
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  if (!stopped && startedAssets >= maxAssets && startedAssets < candidates.length) {
     summary.stopReason = 'max_assets';
   }
-  if (!stopped && summary.costUsd >= maxCostUsd && processed < candidates.length) {
+  if (!stopped && summary.costUsd >= maxCostUsd && startedAssets < candidates.length) {
     summary.stopReason = 'max_cost';
   }
+  await writes.flush();
   if (store.flush) await Promise.resolve(store.flush());
   else if (!options.store) flushTasteStore();
 

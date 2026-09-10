@@ -73,7 +73,7 @@ test('taste commands expose classify-taste flags and export/import subcommands',
   const classify = cli.commands.find((command) => command.name() === 'classify-taste');
   assert.ok(classify);
   const options = classify.options.map((option) => option.long);
-  for (const expected of ['--limit', '--assets', '--max-assets', '--max-cost-usd', '--dry-run', '--json', '--model', '--effort', '--retag-stale', '--retag-legacy', '--retry-unknown', '--no-repair', '--include-video', '--engine']) {
+  for (const expected of ['--limit', '--assets', '--max-assets', '--max-cost-usd', '--concurrency', '--dry-run', '--json', '--model', '--effort', '--retag-stale', '--retag-legacy', '--retry-unknown', '--no-repair', '--include-video', '--engine']) {
     assert.ok(options.includes(expected), `missing ${expected}`);
   }
   const taste = cli.commands.find((command) => command.name() === 'taste');

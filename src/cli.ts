@@ -928,6 +928,7 @@ export function buildCli() {
     .option('--gaps', 'Backfill missing data (quoted tweets, truncated articles, linked article content)', false)
     .option('--yes', 'Skip confirmation prompts', false)
     .option('--classify', 'Classify categories and domains, then run the taste vision pass after syncing media', false)
+    .option('--concurrency <n>', 'Max concurrent taste vision calls (default: 1; cost ceiling may overshoot by up to n-1 assets)', parsePositiveInteger)
     .option('--no-taste', 'Skip the taste vision pass (category and domain classification still run)')
     .option('--no-repair', 'Disable one-run taste repair retries after contract validation failures')
     .option('--no-media', 'Skip downloading media assets after syncing (default: media is downloaded)')
@@ -1107,6 +1108,7 @@ export function buildCli() {
                 engine: engineOverride,
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
@@ -1265,6 +1267,7 @@ export function buildCli() {
                 engine: engineOverride,
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
+                ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
@@ -1521,6 +1524,7 @@ export function buildCli() {
     .option('--assets <json>', 'JSON file containing the exact asset keys to tag')
     .option('--max-assets <n>', 'Per-run asset ceiling', parseTasteCeiling)
     .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
+    .option('--concurrency <n>', 'Max concurrent taste vision calls (default: 1; FT_TASTE_CONCURRENCY; cost ceiling may overshoot by up to n-1 assets)', parsePositiveInteger)
     .option('--dry-run', 'Print worklist counts without invoking an engine', false)
     .option('--json', 'Print dry-run counts and worklist keys as JSON', false)
     .option('--model <name>', 'Model passed to the taste vision engine (default: gpt-5.6-luna)')
@@ -1548,6 +1552,7 @@ export function buildCli() {
         ...(options.limit != null ? { limit: Number(options.limit) } : {}),
         ...(options.maxAssets != null ? { maxAssets: Number(options.maxAssets) } : {}),
         ...(options.maxCostUsd != null ? { maxCostUsd: Number(options.maxCostUsd) } : {}),
+        ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
         ...(options.dryRun ? { dryRun: true } : {}),
         ...(options.retagStale ? { retagStale: true } : {}),
         ...(options.retagLegacy ? { retagLegacy: true } : {}),

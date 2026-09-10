@@ -206,6 +206,83 @@ test('max-cost ceiling stops cleanly when cumulative cost crosses it', async () 
   assert.equal(result.exitCode, 0);
 });
 
+test('bounded concurrency preserves sequential results and serializes writes', async () => {
+  const books = Array.from({ length: 6 }, (_, i) => bookmark(`b${i}`, [photo(`p${i}`)]));
+  const entries = books.map((_, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
+  const delays = [35, 5, 25, 10, 30, 1];
+  const run = async (concurrency: number): Promise<{ result: Awaited<ReturnType<typeof runTasteClassify>>; store: FakeStore }> => {
+    const store = new FakeStore();
+    const result = await runTasteClassify(optionsFor(books, entries, {
+      store,
+      concurrency,
+      clock: () => 0,
+      engine: async (entry) => {
+        const index = Number(entry.assetKey.match(/b(\d+)-a$/)?.[1] ?? 0);
+        await new Promise((resolve) => setTimeout(resolve, delays[index]));
+        return { ok: true, record: { ...baseRecord(), asset: entry.assetKey }, costUsd: 0.1 };
+      },
+    }));
+    return { result, store };
+  };
+
+  const sequential = await run(1);
+  const concurrent = await run(3);
+  assert.deepEqual(concurrent.result, sequential.result);
+  assert.deepEqual(concurrent.store.attempts, entries.map((entry) => `${entry.tweetId}-a`));
+  assert.deepEqual(concurrent.store.results.map((result) => result.key), concurrent.store.attempts);
+  assert.equal(concurrent.store.results.length, entries.length);
+  assert.deepEqual(concurrent.store.rows.map((row) => row.asset_key), concurrent.store.attempts);
+});
+
+test('bounded concurrency never exceeds its worker count and respects ceilings', async () => {
+  const books = Array.from({ length: 8 }, (_, i) => bookmark(`b${i}`, [photo(`p${i}`)]));
+  const entries = books.map((_, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    concurrency: 3,
+    maxAssets: 4,
+    engine: async () => {
+      calls += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 8));
+      inFlight -= 1;
+      return { ok: true, record: baseRecord(), costUsd: 0.1 };
+    },
+  }));
+  assert.equal(calls, 4);
+  assert.equal(result.tagged, 4);
+  assert.equal(result.stopReason, 'max_assets');
+  assert.equal(maxInFlight, 3);
+
+  calls = 0;
+  inFlight = 0;
+  maxInFlight = 0;
+  const costResult = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    concurrency: 3,
+    maxCostUsd: 0.25,
+    engine: async () => {
+      calls += 1;
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight -= 1;
+      return { ok: true, record: baseRecord(), costUsd: 0.1 };
+    },
+  }));
+  // Three calls fit in the initial pool; at most n-1 further assets can be
+  // started before completed costs reach the ceiling.
+  assert.ok(calls >= 3 && calls <= 5);
+  assert.equal(costResult.tagged, calls);
+  assert.equal(costResult.stopReason, 'max_cost');
+  assert.equal(maxInFlight, 3);
+  assert.equal(costResult.costUsd, Number((calls * 0.1).toFixed(12)));
+});
+
 test('classify propagates provider usage and cost source to the row and attempts result', async () => {
   const books = [bookmark('b1', [photo('p1')])];
   const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
