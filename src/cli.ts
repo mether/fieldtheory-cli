@@ -1533,6 +1533,7 @@ export function buildCli() {
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
     .option('--no-repair', 'Disable one-run repair retry after contract validation failures')
+    .option('--no-output-schema', 'Disable Codex provider-side output schema and use the inline schema')
     .option('--include-video', 'Include downloaded video clips (default: stills only)', false)
     .addOption(new Option('--engine <name>', 'Taste vision engine (default: codex)'))
     .action(safe(async (options) => {
@@ -1558,6 +1559,7 @@ export function buildCli() {
         ...(options.retagLegacy ? { retagLegacy: true } : {}),
         ...(options.retryUnknown ? { retryUnknown: true } : {}),
         ...(options.repair === false ? { repair: false } : {}),
+        ...(options.outputSchema === false ? { noOutputSchema: true } : {}),
         ...(options.includeVideo ? { includeVideo: true } : {}),
         ...(options.engine ? { engine: String(options.engine) } : {}),
         ...(model ? { model } : {}),

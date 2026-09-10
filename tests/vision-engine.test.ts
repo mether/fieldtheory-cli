@@ -10,6 +10,7 @@ import {
   buildVisionArgv,
   claudeArgv,
   deriveCodexCost,
+  deriveCodexOutputSchema,
   extractVisionResult,
   runVisionCall,
   type VisionSpawn,
@@ -163,6 +164,98 @@ test('still argv carries exactly one image path and required system/schema argum
   assert.equal(built.cwd, '/tmp/media');
 });
 
+test('Codex provider schema requires all retained properties, nulls optionals, and strips conditionals', () => {
+  const schema = deriveCodexOutputSchema({
+    type: 'object',
+    additionalProperties: false,
+    required: ['fixed'],
+    properties: {
+      fixed: { type: 'string' },
+      optional: { type: 'string', enum: ['x'] },
+      other_values: { type: 'object', additionalProperties: { type: 'string' } },
+    },
+    if: { required: ['fixed'] },
+    then: { required: ['optional'] },
+    dependentRequired: { fixed: ['optional'] },
+    anyOf: [{ required: ['fixed'] }],
+  });
+  assert.deepEqual(schema.required, ['fixed', 'optional']);
+  assert.deepEqual(schema.properties?.optional, {
+    type: ['string', 'null'],
+    enum: ['x', null],
+  });
+  assert.equal('other_values' in (schema.properties as Record<string, unknown>), false);
+  for (const key of ['if', 'then', 'dependentRequired', 'anyOf']) assert.equal(key in schema, false);
+});
+
+test('active Codex argv uses a temp output schema and removes its inline schema block', () => {
+  const contract = loadTasteContract(fixturePath);
+  const built = buildVisionArgv(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex' },
+  );
+  const schemaIndex = built.argv.indexOf('--output-schema');
+  assert.notEqual(schemaIndex, -1);
+  const schemaPath = built.argv[schemaIndex + 1];
+  assert.ok(schemaPath && fs.existsSync(schemaPath));
+  assert.equal(built.prompt.includes('Your output MUST conform to this JSON Schema'), false);
+  const providerSchema = JSON.parse(fs.readFileSync(schemaPath, 'utf8')) as { required?: string[] };
+  assert.equal(providerSchema.required?.includes('subtype'), true);
+  fs.rmSync(path.dirname(schemaPath), { recursive: true, force: true });
+});
+
+test('Codex provider schema can be disabled by option or environment', () => {
+  const contract = loadTasteContract(fixturePath);
+  const optionBuilt = buildVisionArgv(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex', noOutputSchema: true },
+  );
+  assert.equal(optionBuilt.argv.includes('--output-schema'), false);
+  assert.match(optionBuilt.prompt, /Your output MUST conform to this JSON Schema/);
+
+  const previous = process.env.FT_TASTE_NO_OUTPUT_SCHEMA;
+  process.env.FT_TASTE_NO_OUTPUT_SCHEMA = '1';
+  try {
+    const envBuilt = buildVisionArgv(
+      { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+      { contract, engine: 'codex' },
+    );
+    assert.equal(envBuilt.argv.includes('--output-schema'), false);
+    assert.match(envBuilt.prompt, /Your output MUST conform to this JSON Schema/);
+  } finally {
+    if (previous === undefined) delete process.env.FT_TASTE_NO_OUTPUT_SCHEMA;
+    else process.env.FT_TASTE_NO_OUTPUT_SCHEMA = previous;
+  }
+});
+
+test('Codex schema rejection retries with the inline schema and returns the validated record', async () => {
+  const contract = loadTasteContract(fixturePath);
+  const calls: Array<{ args: readonly string[] }> = [];
+  let attempt = 0;
+  const spawn = ((command: string, args: readonly string[], spawnOptions: { cwd?: string }) => {
+    calls.push({ args });
+    const child = new StubChild();
+    queueMicrotask(() => {
+      if (attempt++ === 0) {
+        child.stderr.emit('data', 'provider rejected output schema: unsupported keyword');
+        child.emit('close', 2, null);
+      } else {
+        child.stdout.emit('data', JSON.stringify(resultEvent(stillRecord())));
+        child.emit('close', 0, null);
+      }
+    });
+    return child;
+  }) as VisionSpawn;
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex', spawnImpl: spawn },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.args.includes('--output-schema'), true);
+  assert.equal(calls[1]?.args.includes('--output-schema'), false);
+});
+
 test('repair feedback is appended to the vision prompt', () => {
   const contract = loadTasteContract(fixturePath);
   const built = buildVisionArgv(
@@ -198,7 +291,8 @@ test('video argv names poster and montage, and carries the video schema', () => 
   assert.equal((built.argv.join('\n').match(/\/tmp\/media\/montage\.png/g) ?? []).length, 1);
   assert.equal(built.argv.includes(SYSTEM_PROMPT), false); // Codex carries it in stdin.
   assert.equal(built.prompt.includes(SYSTEM_PROMPT), true);
-  assert.equal(built.prompt.includes(JSON.stringify(contract.schemaFor('video'))), true);
+  assert.equal(built.prompt.includes('Your output MUST conform to this JSON Schema'), false);
+  assert.equal(built.argv.includes('--output-schema'), true);
 });
 
 test('codex plain JSON output uses the same validation path', async () => {

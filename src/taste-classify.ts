@@ -232,6 +232,8 @@ export interface TasteClassifyOptions extends BuildWorklistOptions {
   concurrency?: number;
   /** Retry one vision call after a contract validation failure (default: true). */
   repair?: boolean;
+  /** Disable Codex's provider-side output schema and retain the inline schema. */
+  noOutputSchema?: boolean;
   dryRun?: boolean;
   /** Override the committed list in tests or an embedding CLI. */
   skipListPath?: string;
@@ -1021,6 +1023,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
         model: profile.model,
         effort: profile.effort,
         engine: profile.engine,
+        ...(options.noOutputSchema ? { noOutputSchema: true } : {}),
       };
       let result: NormalizedEngineResult = { ok: false, costUsd: 0, failure: 'invalid', error: 'vision call failed' };
       let record: JsonObject | undefined;

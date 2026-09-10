@@ -7,6 +7,8 @@
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   redactSecrets,
@@ -18,6 +20,7 @@ import {
   schemaFor as activeSchemaFor,
   validateRecord as activeValidateRecord,
   type JsonObject,
+  type JsonValue,
   type LoadedTasteContract,
   type MediaKind,
 } from './taste-contract.js';
@@ -105,6 +108,8 @@ export interface VisionEngineOptions {
   spawn?: VisionSpawn;
   /** Validation feedback for one repair retry, appended to the model prompt. */
   repairError?: string;
+  /** Disable Codex's provider-side output schema and retain the inline schema. */
+  noOutputSchema?: boolean;
   dryRun?: boolean;
 }
 
@@ -150,6 +155,15 @@ interface VisionPaths {
   kind: MediaKind;
   paths: string[];
   cwd: string;
+}
+
+interface BuiltVisionCall {
+  argv: string[];
+  prompt: string;
+  cwd: string;
+  engine: VisionEngineName;
+  mediaKind: MediaKind;
+  outputSchemaPath?: string;
 }
 
 interface ParsedEvent {
@@ -243,6 +257,117 @@ function schemaString(entry: VisionMediaEntry, options: VisionEngineOptions): st
   return JSON.stringify(contractFor(options).schemaFor(kind));
 }
 
+const CONDITIONAL_SCHEMA_KEYS = new Set([
+  'if',
+  'then',
+  'else',
+  'dependentRequired',
+  'dependentSchemas',
+  'anyOf',
+]);
+
+function isFreeObjectSchema(value: unknown): boolean {
+  if (!isObject(value) || value.type !== 'object') return false;
+  return isObject(value.additionalProperties);
+}
+
+function nullableProviderNode(node: JsonObject): JsonObject {
+  const output = structuredClone(node) as JsonObject;
+  const type = output.type;
+  if (typeof type === 'string') {
+    output.type = [type, 'null'];
+  } else if (Array.isArray(type)) {
+    const types = type.filter((value): value is string => typeof value === 'string');
+    if (!types.includes('null')) types.push('null');
+    output.type = types;
+  } else {
+    output.type = ['null'];
+  }
+  if (Array.isArray(output.enum) && !output.enum.some((value) => value === null)) {
+    output.enum = [...output.enum, null];
+  }
+  return output;
+}
+
+/**
+ * Convert a contract schema to the strict subset accepted by Codex/OpenAI
+ * structured outputs. The contract remains authoritative for validation; this
+ * variant only describes what the provider may emit.
+ */
+export function deriveCodexOutputSchema(schema: JsonObject): JsonObject {
+  const deriveNode = (value: unknown, optional = false): JsonValue => {
+    if (Array.isArray(value)) return value.map((item) => deriveNode(item));
+    if (!isObject(value)) return value as JsonValue;
+
+    const output: JsonObject = {};
+    const sourceProperties = isObject(value.properties) ? value.properties : undefined;
+    const sourceRequired = new Set(
+      Array.isArray(value.required)
+        ? value.required.filter((key): key is string => typeof key === 'string')
+        : [],
+    );
+
+    for (const [key, child] of Object.entries(value)) {
+      if (CONDITIONAL_SCHEMA_KEYS.has(key) || key === 'required' || key === 'properties' || key === 'additionalProperties') {
+        continue;
+      }
+      if (key === 'const') {
+        // const is useful to the contract validator but is not in the provider
+        // subset; enum expresses the same constraint for one value.
+        output.enum = [child as JsonValue];
+        continue;
+      }
+      output[key] = deriveNode(child);
+    }
+
+    if (sourceProperties) {
+      const properties: JsonObject = {};
+      for (const [key, child] of Object.entries(sourceProperties)) {
+        // OpenAI's strict mode does not support arbitrary-key object schemas.
+        // `other_values` is deliberately contract-only; records still go
+        // through the contract validator after the provider returns them.
+        if (key === 'other_values' && !sourceRequired.has(key) && isFreeObjectSchema(child)) continue;
+        const childSchema = deriveNode(child, !sourceRequired.has(key));
+        if (isObject(childSchema)) properties[key] = childSchema as JsonObject;
+      }
+      output.properties = properties;
+      output.required = Object.keys(properties);
+      output.additionalProperties = false;
+    } else if (value.type === 'object' || isObject(value.additionalProperties)) {
+      output.additionalProperties = false;
+    }
+
+    return optional ? nullableProviderNode(output) : output;
+  };
+
+  const derived = deriveNode(schema);
+  if (!isObject(derived)) throw new Error('Taste record schema must be an object.');
+  return derived as JsonObject;
+}
+
+/** Alias used by callers that refer to the provider schema generically. */
+export const deriveProviderSchema = deriveCodexOutputSchema;
+
+function outputSchemaDisabled(options: VisionEngineOptions): boolean {
+  return options.noOutputSchema === true || process.env.FT_TASTE_NO_OUTPUT_SCHEMA === '1';
+}
+
+function writeCodexOutputSchema(schema: JsonObject): string {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'ft-taste-schema-'));
+  const filePath = path.join(directory, 'record.schema.json');
+  writeFileSync(filePath, `${JSON.stringify(deriveCodexOutputSchema(schema))}\n`, 'utf8');
+  return filePath;
+}
+
+function cleanupOutputSchema(filePath: string | undefined): void {
+  if (!filePath) return;
+  try {
+    rmSync(path.dirname(filePath), { recursive: true, force: true });
+  } catch {
+    // Best-effort cleanup; the file lives in a dedicated system temp folder.
+  }
+}
+
 function engineNameOf(engine: VisionEngineName | ResolvedEngine | undefined): VisionEngineName {
   if (!engine) return 'claude';
   return typeof engine === 'string' ? engine : engine.name as VisionEngineName;
@@ -266,7 +391,7 @@ function engineEffortOf(engine: VisionEngineName | ResolvedEngine | undefined, o
 export function buildVisionArgv(
   entry: VisionMediaEntry,
   options: VisionEngineOptions = {},
-): { argv: string[]; prompt: string; cwd: string; engine: VisionEngineName; mediaKind: MediaKind } {
+): BuiltVisionCall {
   const engine = options.engine;
   const name = engineNameOf(engine);
   if (name !== 'claude' && name !== 'codex') throw new Error(`Unknown vision engine: ${name}`);
@@ -281,7 +406,13 @@ export function buildVisionArgv(
     return { argv, prompt, cwd, engine: name, mediaKind: kind };
   }
 
-  prompt = `${SYSTEM_PROMPT}\n\n${prompt}\n\nYour output MUST conform to this JSON Schema (return JSON only):\n${schema}`;
+  let outputSchemaPath: string | undefined;
+  if (outputSchemaDisabled(options)) {
+    prompt = `${SYSTEM_PROMPT}\n\n${prompt}\n\nYour output MUST conform to this JSON Schema (return JSON only):\n${schema}`;
+  } else {
+    outputSchemaPath = writeCodexOutputSchema(contractFor(options).schemaFor(kind));
+    prompt = `${SYSTEM_PROMPT}\n\n${prompt}`;
+  }
   const argv = [
     'exec',
     '--json',
@@ -290,12 +421,13 @@ export function buildVisionArgv(
     '--ephemeral',
     '-C', cwd,
     '--skip-git-repo-check',
+    ...(outputSchemaPath ? ['--output-schema', outputSchemaPath] : []),
     '-i', paths[0]!,
     ...(kind === 'video' ? ['-i', paths[1]!] : []),
     '-s', 'read-only',
     '-',
   ];
-  return { argv, prompt, cwd, engine: name, mediaKind: kind };
+  return { argv, prompt, cwd, engine: name, mediaKind: kind, ...(outputSchemaPath ? { outputSchemaPath } : {}) };
 }
 
 /** Alias retained for callers that use the runner terminology. */
@@ -589,7 +721,10 @@ export async function runVisionCall(
 ): Promise<VisionResult | VisionDryRun> {
   if (options.dryRun) {
     const built = buildVisionArgv(entry, options);
-    return { dryRun: true, ...built };
+    const { outputSchemaPath: _outputSchemaPath, ...dryRunBuilt } = built;
+    const result: VisionDryRun = { dryRun: true, ...dryRunBuilt };
+    cleanupOutputSchema(built.outputSchemaPath);
+    return result;
   }
   const resolved = await resolveVisionEngine(options);
   const built = buildVisionArgv(entry, { ...options, engine: resolved });
@@ -602,6 +737,7 @@ export async function runVisionCall(
       stdio: ['pipe', 'pipe', 'pipe'],
     });
   } catch (error) {
+    cleanupOutputSchema(built.outputSchemaPath);
     return failure('spawn', resolved.label, built.mediaKind, (error as Error).message);
   }
   const stdout: string[] = [];
@@ -615,6 +751,7 @@ export async function runVisionCall(
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      cleanupOutputSchema(built.outputSchemaPath);
       resolve(result);
     };
     const kill = (): void => {
@@ -648,6 +785,19 @@ export async function runVisionCall(
       const out = stdout.join('');
       const err = stderr.join('');
       if (code !== 0) {
+        if (built.outputSchemaPath && /\bschema\b/i.test(`${err}\n${out}`)) {
+          process.stderr.write('  Taste provider rejected --output-schema; retrying with inline schema.\n');
+          void runVisionCall(entry, { ...options, noOutputSchema: true }).then((fallback) => {
+            if ('dryRun' in fallback) {
+              finish(failure('spawn', resolved.label, built.mediaKind, 'inline schema fallback did not run'));
+            } else {
+              finish(fallback);
+            }
+          }).catch((error: unknown) => {
+            finish(failure('spawn', resolved.label, built.mediaKind, error instanceof Error ? error.message : String(error)));
+          });
+          return;
+        }
         const detail = stderrTail(err || out || `child exited with code ${code ?? 'null'}${signal ? ` (${signal})` : ''}`);
         finish(failure(hasLimitMarker(`${err}\n${out}`) ? 'limit' : (looksRefused(detail) ? 'refused' : 'spawn'), resolved.label, built.mediaKind, detail));
         return;
