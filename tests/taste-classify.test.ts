@@ -194,6 +194,30 @@ test('current rows are excluded while stale rows are counted and opt-in retagged
   assert.deepEqual(retag.worklist.map((entry) => entry.assetKey), ['stale']);
 });
 
+test('requested stale rows are reported as stale-kept when retagging is disabled', () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-stale.jpg')];
+  const result = buildWorklist(books as never, entries, {
+    assets: ['tweet-b1-stale'],
+    vocabularyHash: 'v1',
+    existingRows: [{ asset_key: 'tweet-b1-stale', vocabulary_sha256: 'old', lineage: 'arrival' }],
+  });
+  assert.deepEqual(result.requestedUnresolved, [{ assetKey: 'tweet-b1-stale', reason: 'stale-kept' }]);
+  assert.equal(result.requestedCounts.staleKept, 1);
+});
+
+test('requested downloaded video is reported as parked-video when video inclusion is disabled', () => {
+  const books = [bookmark('b1', [video('preview', [variant('mp4', 500)])])];
+  const entries = [
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+  ];
+  const result = buildWorklist(books as never, entries, { assets: ['tweet-b1-clip'] });
+  assert.deepEqual(result.worklist, []);
+  assert.deepEqual(result.requestedUnresolved, [{ assetKey: 'tweet-b1-clip', reason: 'parked-video' }]);
+  assert.equal(result.requestedCounts.parkedVideos, 1);
+});
+
 test('outcome_unknown assets are excluded unless retryUnknown is enabled', async () => {
   const store = new FakeStore();
   store.unknown = ['tweet-b1-a'];

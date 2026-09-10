@@ -150,8 +150,10 @@ export interface WorklistCounts {
 export type RequestedAssetReason =
   | 'skipped'
   | 'legacy-kept'
+  | 'stale-kept'
   | 'current'
   | 'parked-video-poster'
+  | 'parked-video'
   | 'not-downloaded'
   | 'unknown';
 
@@ -165,8 +167,10 @@ export interface RequestedAssetCounts {
   worklisted: number;
   skipped: number;
   legacyKept: number;
+  staleKept: number;
   current: number;
   parkedVideoPosters: number;
+  parkedVideos: number;
   notDownloaded: number;
   unknown: number;
 }
@@ -555,8 +559,10 @@ export function buildWorklist(
     worklisted: 0,
     skipped: 0,
     legacyKept: 0,
+    staleKept: 0,
     current: 0,
     parkedVideoPosters: 0,
+    parkedVideos: 0,
     notDownloaded: 0,
     unknown: 0,
   };
@@ -565,8 +571,10 @@ export function buildWorklist(
     requestedUnresolved.set(assetKey, { assetKey, reason, ...(mappedTo ? { mappedTo } : {}) });
     if (reason === 'skipped') requestedCounts.skipped += 1;
     else if (reason === 'legacy-kept') requestedCounts.legacyKept += 1;
+    else if (reason === 'stale-kept') requestedCounts.staleKept += 1;
     else if (reason === 'current') requestedCounts.current += 1;
     else if (reason === 'parked-video-poster') requestedCounts.parkedVideoPosters += 1;
+    else if (reason === 'parked-video') requestedCounts.parkedVideos += 1;
     else if (reason === 'not-downloaded') requestedCounts.notDownloaded += 1;
     else requestedCounts.unknown += 1;
   };
@@ -661,7 +669,10 @@ export function buildWorklist(
         markRequested(candidate.assetKey, 'legacy-kept');
         return;
       }
-      if (!options.retagStale && isStale) return;
+      if (!options.retagStale && isStale) {
+        markRequested(candidate.assetKey, 'stale-kept');
+        return;
+      }
       if (!isStale && !isLegacy) {
         markRequested(candidate.assetKey, 'current');
         return;
@@ -672,6 +683,7 @@ export function buildWorklist(
     seenAssets.add(candidate.assetKey);
     if (candidate.mediaKind === 'video' && !options.includeVideo) {
       counts.parkedVideos += 1;
+      markRequested(candidate.assetKey, 'parked-video');
       return;
     }
     markWorklisted(candidate.assetKey);

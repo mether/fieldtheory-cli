@@ -891,8 +891,10 @@ export function buildCli() {
     const requestedBucketLabels: Array<[keyof typeof summary.requestedCounts, string]> = [
       ['skipped', 'skipped'],
       ['legacyKept', 'legacy kept'],
+      ['staleKept', 'stale kept'],
       ['current', 'current'],
       ['parkedVideoPosters', 'parked video posters'],
+      ['parkedVideos', 'parked video'],
       ['notDownloaded', 'not downloaded'],
       ['unknown', 'unknown'],
     ];
