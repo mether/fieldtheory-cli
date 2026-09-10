@@ -369,9 +369,15 @@ function tasteTextForRecord(recordJson: string): string {
   const pairs: string[] = [];
   const seen = new Set<string>();
   const prose: string[] = [];
+  const retrievalProseFields = new Set(['evidence', 'search_terms', 'visible_text']);
   for (const [field, value] of Object.entries(parsed as Record<string, unknown>)) {
-    if (field === 'summary' || field === 'notes') {
-      if (typeof value === 'string' && value.trim()) prose.push(value.trim());
+    if (field === 'summary' || field === 'notes' || retrievalProseFields.has(field)) {
+      const values = Array.isArray(value) ? value : [value];
+      const text = values
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+        .join(' ');
+      if (text) prose.push(text);
       continue;
     }
     // These are provenance/escape-hatch fields, not searchable dimensions.

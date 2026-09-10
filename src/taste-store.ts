@@ -456,7 +456,9 @@ export async function importJsonl(filePath = tasteExportPath()): Promise<number>
       );
       if (row.bookmark_id) affected.add(row.bookmark_id);
     }
-    rebuildTasteDerived(current.db, affected);
+    // Import is also the migration boundary for derived text. Rebuild every
+    // bookmark so rows already in the database pick up newly indexed fields.
+    rebuildTasteDerived(current.db);
     current.db.run('COMMIT');
   } catch (error) {
     current.db.run('ROLLBACK');

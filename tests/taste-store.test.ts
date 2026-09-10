@@ -191,6 +191,63 @@ test('taste FTS is available immediately and underscore values do not match twee
   } finally { await finish(saved); }
 });
 
+test('taste FTS indexes retrieval terms, visible text, and evidence on upsert and import', async () => {
+  const saved = process.env.FT_DATA_DIR;
+  const sourceDir = await isolated();
+  const retrievalRecord = {
+    surface_type: 'dashboard_saas',
+    subtype: 'overview',
+    palette: 'dark_neutral',
+    accent_hue: 'electric_blue',
+    type_treatment: 'refined_sans',
+    layout: 'card_based',
+    dimensionality: 'flat',
+    density: 'medium',
+    mood: 'clinical_technical',
+    motifs: ['none'],
+    relevance: 'design_relevant',
+    elements: ['chart', 'table'],
+    summary: 'A calm risk cockpit',
+    notes: 'Risk analytics dashboard with a dense table.',
+    key_takeaway: 'Use restrained hierarchy to surface risk.',
+    reuse_notes: 'Useful for operational dashboards.',
+    search_terms: ['fraud risk', 'dense table'],
+    visible_text: 'Open investigations 42',
+    evidence: ['Metric cards show a clear severity hierarchy.'],
+    ambiguous: [],
+    other_values: {},
+  };
+  try {
+    await upsertRows([{ ...row('retrieval'), record_json: JSON.stringify(retrievalRecord) }], { threshold: 1 });
+    const beforeImport = await openDb(twitterBookmarksIndexPath());
+    try {
+      const text = String(beforeImport.exec("SELECT taste_text FROM bookmarks WHERE id = 'b1'")[0].values[0][0]);
+      assert.match(text, /fraud risk/);
+      assert.match(text, /dense table/);
+      assert.match(text, /Open investigations 42/);
+      assert.match(text, /Metric cards show a clear severity hierarchy/);
+    } finally { beforeImport.close(); }
+
+    const exportPath = path.join(sourceDir, 'retrieval.jsonl');
+    assert.equal(await exportJsonl(exportPath), 1);
+    closeTasteStore();
+    const targetDir = await mkdtemp(path.join(tmpdir(), 'ft-taste-import-retrieval-'));
+    process.env.FT_DATA_DIR = targetDir;
+    await writeFile(path.join(targetDir, 'bookmarks.jsonl'), `${RECORDS.map((record) => JSON.stringify(record)).join('\n')}\n`);
+    await buildIndex();
+    assert.equal(await importJsonl(exportPath), 1);
+    const afterImport = await openDb(twitterBookmarksIndexPath());
+    try {
+      const text = String(afterImport.exec("SELECT taste_text FROM bookmarks WHERE id = 'b1'")[0].values[0][0]);
+      assert.match(text, /fraud risk/);
+      assert.match(text, /Open investigations 42/);
+      assert.match(text, /Metric cards show a clear severity hierarchy/);
+      const stored = afterImport.exec("SELECT record_json FROM bookmark_media_taste WHERE asset_key = 'retrieval'")[0].values[0][0];
+      assert.deepEqual(JSON.parse(String(stored)), retrievalRecord);
+    } finally { afterImport.close(); }
+  } finally { await finish(saved); }
+});
+
 test('attempts reconciliation reports unknown outcomes and cross-run failures', async () => {
   const saved = process.env.FT_DATA_DIR;
   await isolated();
