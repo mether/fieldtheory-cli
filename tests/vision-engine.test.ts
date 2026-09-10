@@ -6,6 +6,7 @@ import path from 'node:path';
 import { loadTasteContract, type JsonObject } from '../src/taste-contract.js';
 import {
   LIMIT_MARKERS,
+  CODEX_STARTUP_FAILURE_MARKERS,
   SYSTEM_PROMPT,
   buildVisionArgv,
   claudeArgv,
@@ -14,6 +15,7 @@ import {
   extractVisionResult,
   runVisionBatch,
   runVisionCall,
+  isCodexStartupFailure,
   type VisionSpawn,
 } from '../src/vision-engine.js';
 
@@ -268,6 +270,17 @@ test('active Codex argv uses a temp output schema and removes its inline schema 
   fs.rmSync(path.dirname(schemaPath), { recursive: true, force: true });
 });
 
+test('Codex taste argv disables inherited MCP servers with a config override', () => {
+  const contract = loadTasteContract(fixturePath);
+  const built = buildVisionArgv(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex' },
+  );
+  const configOverrides = built.argv.flatMap((value, index) => value === '-c' ? [built.argv[index + 1]] : []);
+  assert.ok(configOverrides.includes('mcp_servers={}'));
+  assert.equal(built.argv.includes('--ignore-user-config'), false);
+});
+
 test('Codex provider schema can be disabled by option or environment', () => {
   const contract = loadTasteContract(fixturePath);
   const optionBuilt = buildVisionArgv(
@@ -361,6 +374,35 @@ test('Codex schema rejection is remembered once for the rest of a batch', async 
   assert.equal(calls[1]?.args.includes('--output-schema'), false);
   assert.equal(calls[2]?.args.includes('--output-schema'), false);
   assert.equal(writes.filter((line) => line.includes('Taste provider rejected --output-schema')).length, 1);
+});
+
+test('Codex model-refresh and MCP transport signatures classify as spawn and retry once', async () => {
+  const contract = loadTasteContract(fixturePath);
+  assert.equal(isCodexStartupFailure(CODEX_STARTUP_FAILURE_MARKERS[0]), true);
+  assert.equal(isCodexStartupFailure(`${CODEX_STARTUP_FAILURE_MARKERS[1]} ... MCP HTTP header`), true);
+  const calls: Array<{ args: readonly string[] }> = [];
+  let attempt = 0;
+  const spawn = ((_command: string, args: readonly string[]) => {
+    calls.push({ args });
+    const child = new StubChild();
+    queueMicrotask(() => {
+      if (attempt++ === 0) {
+        child.stderr.emit('data', CODEX_STARTUP_FAILURE_MARKERS[1]);
+        child.emit('close', 1, null);
+      } else {
+        child.stdout.emit('data', JSON.stringify(resultEvent(stillRecord())));
+        child.emit('close', 0, null);
+      }
+    });
+    return child;
+  }) as VisionSpawn;
+  const result = await runVisionCall(
+    { mediaKind: 'still', imagePath: '/tmp/media/still.png' },
+    { contract, engine: 'codex', spawnImpl: spawn },
+  );
+  assert.equal(result.ok, true);
+  assert.equal(calls.length, 2);
+  assert.match(String(result.retryReason), /Transport channel closed/);
 });
 
 test('repair feedback is appended to the vision prompt', () => {

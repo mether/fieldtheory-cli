@@ -19,13 +19,31 @@ import {
   prompt as activePrompt,
   schemaFor as activeSchemaFor,
   validateRecord as activeValidateRecord,
+  validateRecordDetailed as activeValidateRecordDetailed,
   type JsonObject,
   type JsonValue,
   type LoadedTasteContract,
   type MediaKind,
+  type TasteValidationErrorDetails,
+  type TasteValidationResult,
+  TasteValidationError,
 } from './taste-contract.js';
 
 export const VISION_TIMEOUT_MS = 300_000;
+export const VISION_RETRY_BACKOFF_MS = 100;
+
+/** Codex startup errors caused by model refresh or an inherited MCP server. */
+export const CODEX_STARTUP_FAILURE_MARKERS = [
+  'codex_models_manager::manager: failed to refresh available models: timeout waiting for child process to exit',
+  'rmcp::transport::worker: worker quit with fatal: Transport channel closed',
+] as const;
+
+export function isCodexStartupFailure(value: string): boolean {
+  return (
+    /codex_models_manager::manager:[\s\S]*failed to refresh available models:[\s\S]*timeout waiting for child process to exit/i.test(value)
+    || /rmcp::transport::worker:[\s\S]*worker quit with fatal:[\s\S]*transport channel closed/i.test(value)
+  );
+}
 
 /** Fast-path markers for a provider/session limit. */
 export const LIMIT_MARKERS = [
@@ -87,6 +105,7 @@ export interface VisionContract {
   prompt: string;
   schemaFor(mediaKind: MediaKind): JsonObject;
   validateRecord(record: unknown, mediaKind: MediaKind): JsonObject;
+  validateRecordDetailed?(record: unknown, mediaKind: MediaKind): TasteValidationResult;
 }
 
 export type VisionSpawn = (
@@ -139,6 +158,8 @@ export interface VisionSuccess {
   costUsd: number;
   totalCostUsd: number;
   usage?: VisionUsage;
+  normalised?: string[];
+  retryReason?: string;
   costSource: 'reported' | 'derived' | 'unknown';
 }
 
@@ -154,7 +175,15 @@ export interface VisionFailure {
   costUsd: number;
   totalCostUsd: number;
   usage?: VisionUsage;
+  validationError?: VisionValidationError;
+  retryReason?: string;
   costSource: 'reported' | 'derived' | 'unknown';
+}
+
+export interface VisionValidationError {
+  code: string;
+  details: TasteValidationErrorDetails;
+  message: string;
 }
 
 export type VisionResult = VisionSuccess | VisionFailure;
@@ -235,7 +264,12 @@ function mediaPaths(entry: VisionMediaEntry, options: VisionEngineOptions): Visi
 
 function contractFor(options: VisionEngineOptions): VisionContract {
   if (options.contract) return options.contract;
-  return { prompt: activePrompt, schemaFor: activeSchemaFor, validateRecord: activeValidateRecord };
+  return {
+    prompt: activePrompt,
+    schemaFor: activeSchemaFor,
+    validateRecord: activeValidateRecord,
+    validateRecordDetailed: activeValidateRecordDetailed,
+  };
 }
 
 function captionOf(entry: VisionMediaEntry): string {
@@ -464,6 +498,9 @@ export function buildVisionArgv(
     '--json',
     ...(model ? ['-m', model] : []),
     ...(effort ? ['-c', `model_reasoning_effort="${effort}"`] : []),
+    // Taste calls must not inherit the user's MCP servers. In particular,
+    // parallel calls otherwise contend while MCP HTTP headers are refreshed.
+    '-c', 'mcp_servers={}',
     '--ephemeral',
     '-C', cwd,
     '--skip-git-repo-check',
@@ -697,6 +734,11 @@ function looksRefused(value: string): boolean {
   return /\b(refus(?:e|ed|al)|cannot assist|can't assist|unable to comply|content policy|safety policy|not able to help)\b/i.test(value);
 }
 
+function validationInfo(error: unknown): VisionValidationError | undefined {
+  if (!(error instanceof TasteValidationError)) return undefined;
+  return { code: error.code, details: error.details, message: error.message };
+}
+
 function failure(
   kind: VisionFailureClass,
   engine: string,
@@ -705,6 +747,7 @@ function failure(
   costUsd = 0,
   usage?: VisionUsage,
   costSource: VisionFailure['costSource'] = engine.startsWith('claude') ? 'reported' : 'unknown',
+  extras: Pick<VisionFailure, 'validationError' | 'retryReason'> = {},
 ): VisionFailure {
   return {
     ok: false,
@@ -717,6 +760,8 @@ function failure(
     costUsd,
     totalCostUsd: costUsd,
     ...(usage ? { usage } : {}),
+    ...(extras.validationError ? { validationError: extras.validationError } : {}),
+    ...(extras.retryReason ? { retryReason: extras.retryReason } : {}),
     costSource,
   };
 }
@@ -830,6 +875,11 @@ async function runVisionCallOnce(
       if (settled) return;
       const out = stdout.join('');
       const err = stderr.join('');
+      const startupDetail = `${err}\n${out}`;
+      if (built.engine === 'codex' && isCodexStartupFailure(startupDetail)) {
+        finish(failure('spawn', resolved.label, built.mediaKind, stderrTail(err || out || 'Codex startup failed')));
+        return;
+      }
       if (code !== 0) {
         if (built.outputSchemaPath && /\bschema\b/i.test(`${err}\n${out}`)) {
           const schemaState = options.outputSchemaState;
@@ -872,20 +922,33 @@ async function runVisionCallOnce(
         return;
       }
       try {
-        const record = contractFor(options).validateRecord(parsed.record, built.mediaKind);
+        const contract = contractFor(options);
+        const validated = contract.validateRecordDetailed
+          ? contract.validateRecordDetailed(parsed.record, built.mediaKind)
+          : { record: contract.validateRecord(parsed.record, built.mediaKind), normalised: [] };
         finish({
           ok: true,
           status: 'success',
           engine: resolved.label,
           mediaKind: built.mediaKind,
-          record,
+          record: validated.record,
           costUsd: parsed.costUsd,
           totalCostUsd: parsed.costUsd,
           ...(parsed.usage ? { usage: parsed.usage } : {}),
+          ...(validated.normalised.length ? { normalised: validated.normalised } : {}),
           costSource: parsed.costSource,
         });
       } catch (error) {
-        finish(failure('invalid', resolved.label, built.mediaKind, stderrTail((error as Error).message), parsed.costUsd, parsed.usage, parsed.costSource));
+        finish(failure(
+          'invalid',
+          resolved.label,
+          built.mediaKind,
+          stderrTail((error as Error).message),
+          parsed.costUsd,
+          parsed.usage,
+          parsed.costSource,
+          validationInfo(error) ? { validationError: validationInfo(error) } : {},
+        ));
       }
     });
 
@@ -904,7 +967,7 @@ async function runVisionCallOnce(
  * shared run. This prevents a concurrent batch from starting several calls
  * with a schema the provider has already rejected.
  */
-export async function runVisionCall(
+async function runVisionCallBase(
   entry: VisionMediaEntry,
   options: VisionEngineOptions = {},
 ): Promise<VisionResult | VisionDryRun> {
@@ -926,6 +989,21 @@ export async function runVisionCall(
   } finally {
     releaseProbe();
   }
+}
+
+export async function runVisionCall(
+  entry: VisionMediaEntry,
+  options: VisionEngineOptions = {},
+): Promise<VisionResult | VisionDryRun> {
+  const first = await runVisionCallBase(entry, options);
+  if ('dryRun' in first || first.ok || first.retryReason || !first.engine.startsWith('codex')
+      || first.failure !== 'spawn' || !isCodexStartupFailure(first.error)) {
+    return first;
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, VISION_RETRY_BACKOFF_MS));
+  const retry = await runVisionCallBase(entry, options);
+  if ('dryRun' in retry) return retry;
+  return { ...retry, retryReason: first.error };
 }
 
 export const invokeVision = runVisionCall;
