@@ -206,6 +206,42 @@ test('other selections require explanations and unrelated explanations are dropp
   assert.deepEqual(result.other_values, {});
 });
 
+test('other_values drops nested null and empty labels before storing the selected label', () => {
+  const loaded = loadTasteContract(v2FixturePath);
+  const fields = [
+    'accent_hue', 'dimensionality', 'elements', 'layout', 'mood',
+    'motifs', 'palette', 'surface_type', 'type_treatment',
+  ];
+  const result = loaded.validateRecord(
+    v2StillRecord({
+      palette: 'other',
+      other_values: {
+        ...Object.fromEntries(fields.map((field) => [field, null])),
+        palette: 'warm sepia wash',
+        surface_type: '',
+      },
+    }),
+    'still',
+  );
+  assert.deepEqual(result.other_values, { palette: 'warm sepia wash' });
+});
+
+test('other selections with all-null labels still fail the hard label rule', () => {
+  const loaded = loadTasteContract(v2FixturePath);
+  const fields = [
+    'accent_hue', 'dimensionality', 'elements', 'layout', 'mood',
+    'motifs', 'palette', 'surface_type', 'type_treatment',
+  ];
+  assert.throws(
+    () => loaded.validateRecord(v2StillRecord({
+      surface_type: 'other',
+      subtype: null,
+      other_values: Object.fromEntries(fields.map((field) => [field, null])),
+    }), 'still'),
+    /\$\.other_values\.surface_type is required when surface_type uses other/,
+  );
+});
+
 test('v2 soft rules normalise search terms, visible text, other labels, and bounded arrays', () => {
   const loaded = loadTasteContract(v2FixturePath);
   const input = v2StillRecord({

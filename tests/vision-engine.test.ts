@@ -183,12 +183,17 @@ test('Codex provider schema requires all retained properties, nulls optionals, a
     dependentRequired: { fixed: ['optional'] },
     anyOf: [{ required: ['fixed'] }],
   });
-  assert.deepEqual(schema.required, ['fixed', 'optional']);
+  assert.deepEqual(schema.required, ['fixed', 'optional', 'other_values']);
   assert.deepEqual(schema.properties?.optional, {
     type: ['string', 'null'],
     enum: ['x', null],
   });
-  assert.equal('other_values' in (schema.properties as Record<string, unknown>), false);
+  assert.deepEqual(schema.properties?.other_values, {
+    type: 'object',
+    properties: {},
+    required: [],
+    additionalProperties: false,
+  });
   for (const key of ['if', 'then', 'dependentRequired', 'anyOf']) assert.equal(key in schema, false);
 });
 
@@ -245,6 +250,7 @@ test('v2 contract derives to a provider-safe schema for still and video', () => 
     const providerProperties = provider.properties as Record<string, unknown>;
     const sourceProperties = source.properties as Record<string, JsonObject>;
     for (const [key, child] of Object.entries(sourceProperties)) {
+      if (key === 'other_values') continue;
       if (sourceRequired.has(key) || !(key in providerProperties)) continue;
       const providerChild = providerProperties[key] as JsonObject;
       assert.ok(
@@ -254,6 +260,20 @@ test('v2 contract derives to a provider-safe schema for still and video', () => 
       if (Array.isArray(child.enum)) {
         assert.ok(Array.isArray(providerChild.enum) && providerChild.enum.includes(null), `${kind}.${key} enum should include null`);
       }
+    }
+    const expectedOtherFields = kind === 'still'
+      ? ['accent_hue', 'dimensionality', 'elements', 'layout', 'mood', 'motifs', 'palette', 'surface_type', 'type_treatment']
+      : [
+        'accent_hue', 'dimensionality', 'elements', 'layout', 'mood', 'motifs',
+        'motion_devices', 'motion_easing', 'motion_pacing', 'motion_role',
+        'motion_transition', 'palette', 'surface_type', 'type_treatment',
+      ];
+    const otherValues = providerProperties.other_values as JsonObject;
+    assert.deepEqual(Object.keys(otherValues.properties as Record<string, unknown>), expectedOtherFields);
+    assert.deepEqual(otherValues.required, expectedOtherFields);
+    assert.equal(otherValues.additionalProperties, false);
+    for (const field of expectedOtherFields) {
+      assert.deepEqual((otherValues.properties as Record<string, unknown>)[field], { type: ['string', 'null'] });
     }
     if (kind === 'video') assert.deepEqual(provider.properties?.media_kind, { enum: ['video'], type: 'string' });
   }

@@ -263,6 +263,12 @@ function normaliseSoftRules(output: JsonObject, schema: JsonObject): string[] {
   const otherValues = output.other_values;
   if (isObject(otherValues)) {
     for (const field of Object.keys(otherValues)) {
+      const label = otherValues[field];
+      if (label === null || (typeof label === 'string' && !label.trim())) {
+        delete otherValues[field];
+        changed.add(`other_values.${field}`);
+        continue;
+      }
       const fieldSchema = properties[field];
       if (!schemaAllowsOther(fieldSchema) || !selectedOther(output[field])) {
         delete otherValues[field];
@@ -318,6 +324,18 @@ function normaliseNullProperties(value: JsonValue, schema: JsonObject, location:
       }
       if (isObject(childSchema)) {
         changed.push(...normaliseNullProperties(value[key], childSchema, `${location}.${key}`));
+      }
+    }
+    if (isObject(schema.additionalProperties)) {
+      for (const [key, child] of Object.entries(value)) {
+        if (key in properties) continue;
+        const childLocation = `${location}.${key}`;
+        if (child === null) {
+          delete value[key];
+          changed.push(childLocation.startsWith('$.') ? childLocation.slice(2) : childLocation);
+          continue;
+        }
+        changed.push(...normaliseNullProperties(child, schema.additionalProperties, childLocation));
       }
     }
     return changed;

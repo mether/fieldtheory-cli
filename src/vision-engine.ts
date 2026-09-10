@@ -325,6 +325,28 @@ function isFreeObjectSchema(value: unknown): boolean {
   return isObject(value.additionalProperties);
 }
 
+function schemaAllowsOther(value: unknown): boolean {
+  if (!isObject(value)) return false;
+  if (Array.isArray(value.enum) && value.enum.includes('other')) return true;
+  return isObject(value.items)
+    && Array.isArray(value.items.enum)
+    && value.items.enum.includes('other');
+}
+
+function otherValueSchema(sourceProperties: Record<string, unknown> | undefined): JsonObject {
+  const properties: JsonObject = {};
+  for (const [field, fieldSchema] of Object.entries(sourceProperties ?? {})) {
+    if (!schemaAllowsOther(fieldSchema)) continue;
+    properties[field] = { type: ['string', 'null'] };
+  }
+  return {
+    type: 'object',
+    properties,
+    required: Object.keys(properties),
+    additionalProperties: false,
+  };
+}
+
 function nullableProviderNode(node: JsonObject): JsonObject {
   const output = structuredClone(node) as JsonObject;
   const type = output.type;
@@ -396,9 +418,13 @@ export function deriveCodexOutputSchema(schema: JsonObject): JsonObject {
       const properties: JsonObject = {};
       for (const [key, child] of Object.entries(sourceProperties)) {
         // OpenAI's strict mode does not support arbitrary-key object schemas.
-        // `other_values` is deliberately contract-only; records still go
-        // through the contract validator after the provider returns them.
-        if (key === 'other_values' && !sourceRequired.has(key) && isFreeObjectSchema(child)) continue;
+        // Project the contract's free-form escape hatch into a closed object
+        // whose keys are derived from the fields that allow the `other` value.
+        // Keep it required so the provider emits nulls for unused dimensions.
+        if (key === 'other_values' && isFreeObjectSchema(child)) {
+          properties[key] = otherValueSchema(sourceProperties);
+          continue;
+        }
         const childSchema = deriveNode(child, !sourceRequired.has(key));
         if (isObject(childSchema)) properties[key] = childSchema as JsonObject;
       }
