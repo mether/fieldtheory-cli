@@ -137,6 +137,37 @@ test('video preview is pending_mp4 until the selected mp4 downloads, then become
   assert.equal(arrived.worklist[0]?.coverOf, 'tweet-b1-cover');
 });
 
+test('requested downloaded video poster is unresolved and maps to the mp4 candidate', () => {
+  const books = [bookmark('b1', [video('preview', [variant('mp4', 500)])])];
+  const entries = [
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4'),
+  ];
+  const result = buildWorklist(books as never, entries, { assets: ['tweet-b1-cover'] });
+  assert.deepEqual(result.worklist, []);
+  assert.deepEqual(result.requestedUnresolved, [{
+    assetKey: 'tweet-b1-cover',
+    reason: 'parked-video-poster',
+    mappedTo: 'tweet-b1-clip',
+  }]);
+  assert.equal(result.requestedCounts.parkedVideoPosters, 1);
+  assert.equal(result.requestedCounts.unknown, 0);
+});
+
+test('requested video poster remains worklisted as pending_mp4 until the mp4 downloads', () => {
+  const books = [bookmark('b1', [video('preview', [variant('mp4', 500)])])];
+  const entries = [
+    manifest('tweet-b1', 'preview', '/tmp/tweet-b1-cover.jpg'),
+    manifest('tweet-b1', 'mp4', '/tmp/tweet-b1-clip.mp4', 'skipped_too_large'),
+  ];
+  const result = buildWorklist(books as never, entries, { assets: ['tweet-b1-cover'] });
+  assert.equal(result.worklist.length, 1);
+  assert.equal(result.worklist[0]?.assetKey, 'tweet-b1-cover');
+  assert.equal(result.worklist[0]?.pendingMp4, true);
+  assert.deepEqual(result.requestedUnresolved, []);
+  assert.equal(result.requestedCounts.worklisted, 1);
+});
+
 test('the same mp4 URL under two tweets has two asset identities', () => {
   const books = [bookmark('b1', [video('p1', [variant('shared', 100)])]), bookmark('b2', [video('p2', [variant('shared', 100)])])];
   const entries = [
@@ -598,8 +629,21 @@ test('dry run returns counts and never invokes the engine', async () => {
   assert.equal(calls, 0);
 });
 
-test('explicit assets reject keys absent from the manifest', () => {
+test('explicit assets report keys absent from the manifest as unknown', () => {
   const books = [bookmark('b1', [photo('p1')])];
   const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
-  assert.throws(() => buildWorklist(books as never, entries, { assets: ['missing-key'] }), /not in media manifest/);
+  const result = buildWorklist(books as never, entries, { assets: ['missing-key'] });
+  assert.deepEqual(result.requestedUnresolved, [{ assetKey: 'missing-key', reason: 'unknown' }]);
+  assert.equal(result.requestedCounts.unknown, 1);
+});
+
+test('explicit assets report a skip-list match as skipped', () => {
+  const books = [bookmark('b1', [photo('p1')])];
+  const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg')];
+  const result = buildWorklist(books as never, entries, {
+    assets: ['tweet-b1-a'],
+    skipList: [{ path: '/tmp/tweet-b1-a.jpg', reason: 'refused', date: '2026-01-01' }],
+  });
+  assert.deepEqual(result.requestedUnresolved, [{ assetKey: 'tweet-b1-a', reason: 'skipped' }]);
+  assert.equal(result.requestedCounts.skipped, 1);
 });

@@ -147,12 +147,40 @@ export interface WorklistCounts {
   skippedProfile: number;
 }
 
+export type RequestedAssetReason =
+  | 'skipped'
+  | 'legacy-kept'
+  | 'current'
+  | 'parked-video-poster'
+  | 'not-downloaded'
+  | 'unknown';
+
+export interface RequestedAssetUnresolved {
+  assetKey: string;
+  reason: RequestedAssetReason;
+  mappedTo?: string;
+}
+
+export interface RequestedAssetCounts {
+  worklisted: number;
+  skipped: number;
+  legacyKept: number;
+  current: number;
+  parkedVideoPosters: number;
+  notDownloaded: number;
+  unknown: number;
+}
+
 export interface WorklistResult {
   worklist: TasteWorklistEntry[];
   stale: number;
   skipped: number;
   profileSkipped: number;
   counts: WorklistCounts;
+  /** Requested asset keys that were not added to the worklist, with reasons. */
+  requestedUnresolved: RequestedAssetUnresolved[];
+  /** Exactly-one bucket counts for the explicit asset request, when present. */
+  requestedCounts: RequestedAssetCounts;
   /** Every key present in the manifest, including assets filtered by status. */
   knownAssetKeys: string[];
   /** Make the result convenient to consume as an iterable in small scripts. */
@@ -284,6 +312,8 @@ export interface TasteClassifySummary {
   schemaMode: 'active' | 'inline' | 'fallback';
   /** Exact post-join asset keys for dry-run consumers (calibration/QA). */
   worklistKeys?: string[];
+  requestedUnresolved: RequestedAssetUnresolved[];
+  requestedCounts: RequestedAssetCounts;
   dryRun?: boolean;
 }
 
@@ -453,7 +483,7 @@ function sourceFor(bookmark: BookmarkRecord, quoted: QuotedTweetSnapshot | undef
   };
 }
 
-function isDownloaded(candidate: CandidateManifest | undefined): candidate is CandidateManifest {
+function isDownloaded(candidate: CandidateManifest | undefined): boolean {
   if (!candidate) return false;
   const status = valueString(entryField(candidate.entry, 'status', 'status'));
   const localPath = valueString(entryField(candidate.entry, 'local_path', 'localPath'));
@@ -512,17 +542,39 @@ export function buildWorklist(
   const options = input;
   const { bySource, known, profile } = normalizedManifest(input.manifest);
   const requestedAssets = options.assets;
-  const requested = requestedAssets ? new Set(requestedAssets) : undefined;
-  if (requested) {
-    for (const key of requested) {
-      if (!known.has(key)) throw new Error(`Unknown taste asset key ${key}: not in media manifest.`);
-    }
-  }
+  const requestedKeys = requestedAssets ? [...new Set(requestedAssets)] : undefined;
+  const requested = requestedKeys ? new Set(requestedKeys) : undefined;
 
   const existing = rowsMap(options.existingRows ?? options.tasteRows ?? options.rows);
   const skips = skipMap(options.skipList ?? options.skipEntries ?? []);
   const worklist: TasteWorklistEntry[] = [];
   const seenAssets = new Set<string>();
+  const requestedUnresolved = new Map<string, RequestedAssetUnresolved>();
+  const requestedWorklisted = new Set<string>();
+  const requestedCounts: RequestedAssetCounts = {
+    worklisted: 0,
+    skipped: 0,
+    legacyKept: 0,
+    current: 0,
+    parkedVideoPosters: 0,
+    notDownloaded: 0,
+    unknown: 0,
+  };
+  const markRequested = (assetKey: string, reason: RequestedAssetReason, mappedTo?: string): void => {
+    if (!requested?.has(assetKey) || requestedWorklisted.has(assetKey) || requestedUnresolved.has(assetKey)) return;
+    requestedUnresolved.set(assetKey, { assetKey, reason, ...(mappedTo ? { mappedTo } : {}) });
+    if (reason === 'skipped') requestedCounts.skipped += 1;
+    else if (reason === 'legacy-kept') requestedCounts.legacyKept += 1;
+    else if (reason === 'current') requestedCounts.current += 1;
+    else if (reason === 'parked-video-poster') requestedCounts.parkedVideoPosters += 1;
+    else if (reason === 'not-downloaded') requestedCounts.notDownloaded += 1;
+    else requestedCounts.unknown += 1;
+  };
+  const markWorklisted = (assetKey: string): void => {
+    if (!requested?.has(assetKey) || requestedWorklisted.has(assetKey) || requestedUnresolved.has(assetKey)) return;
+    requestedWorklisted.add(assetKey);
+    requestedCounts.worklisted += 1;
+  };
   let stale = 0;
   let skipped = 0;
   // Profile images are not represented as mediaObjects on the bookmark. Count
@@ -560,10 +612,14 @@ export function buildWorklist(
       const mp4Url = variantUrlOf(selected);
       const mp4 = mp4Url ? bySource.get(mediaKey(source.tweetId, mp4Url)) : undefined;
       const previewDownloaded = isDownloaded(preview);
-      if (isDownloaded(mp4)) {
+      const mp4Downloaded = isDownloaded(mp4);
+      if (mp4Downloaded) {
+        if (previewDownloaded && preview && requested?.has(preview.assetKey)) {
+          markRequested(preview.assetKey, 'parked-video-poster', mp4!.assetKey);
+        }
         const cover = previewDownloaded ? preview!.assetKey : undefined;
-        candidate = candidateFromManifest(mp4, base, 'video', cover);
-        const mp4Path = valueString(entryField(mp4.entry, 'local_path', 'localPath'))!;
+        candidate = candidateFromManifest(mp4!, base, 'video', cover);
+        const mp4Path = valueString(entryField(mp4!.entry, 'local_path', 'localPath'))!;
         candidate.localPath = mp4Path;
         candidate.local_path = mp4Path;
         candidate.posterPath = previewDownloaded
@@ -573,14 +629,23 @@ export function buildWorklist(
       } else if (previewDownloaded) {
         candidate = candidateFromManifest(preview!, base, 'still', undefined, true);
       }
+      if (mp4 && requested?.has(mp4.assetKey) && !mp4Downloaded) {
+        markRequested(mp4.assetKey, 'not-downloaded');
+      }
+      if (preview && requested?.has(preview.assetKey) && !previewDownloaded && !mp4Downloaded) {
+        markRequested(preview.assetKey, 'not-downloaded');
+      }
     } else if (isDownloaded(preview)) {
-      candidate = candidateFromManifest(preview, base, 'still');
+      candidate = candidateFromManifest(preview!, base, 'still');
+    } else if (preview && requested?.has(preview.assetKey)) {
+      markRequested(preview.assetKey, 'not-downloaded');
     }
     if (!candidate) return;
 
     if (requested && !requested.has(candidate.assetKey)) return;
     const skip = skips.get(candidate.localPath) ?? skips.get(candidate.assetKey);
     if (skip) {
+      markRequested(candidate.assetKey, 'skipped');
       skipped += 1;
       return;
     }
@@ -592,9 +657,15 @@ export function buildWorklist(
       const isLegacy = lineage === 'legacy';
       const isStale = !isLegacy && options.vocabularyHash != null && hash !== options.vocabularyHash;
       if (isStale) stale += 1;
-      if (!options.retagLegacy && isLegacy) return;
+      if (!options.retagLegacy && isLegacy) {
+        markRequested(candidate.assetKey, 'legacy-kept');
+        return;
+      }
       if (!options.retagStale && isStale) return;
-      if (!isStale && !isLegacy) return;
+      if (!isStale && !isLegacy) {
+        markRequested(candidate.assetKey, 'current');
+        return;
+      }
     }
 
     if (seenAssets.has(candidate.assetKey)) return;
@@ -603,6 +674,7 @@ export function buildWorklist(
       counts.parkedVideos += 1;
       return;
     }
+    markWorklisted(candidate.assetKey);
     worklist.push(candidate);
     if (candidate.mediaKind === 'video') counts.videos += 1;
     else counts.stills += 1;
@@ -619,12 +691,24 @@ export function buildWorklist(
     }
   }
 
+  if (requested) {
+    for (const key of requested) {
+      if (!known.has(key) || (!requestedWorklisted.has(key) && !requestedUnresolved.has(key))) {
+        markRequested(key, 'unknown');
+      }
+    }
+  }
+
   const iterableResult: WorklistResult = {
     worklist,
     stale,
     skipped,
     profileSkipped,
     counts,
+    requestedUnresolved: requestedKeys
+      ? requestedKeys.flatMap((assetKey) => requestedUnresolved.get(assetKey) ?? [])
+      : [],
+    requestedCounts,
     knownAssetKeys: [...known].sort(),
     [Symbol.iterator](): IterableIterator<TasteWorklistEntry> {
       return worklist[Symbol.iterator]();
@@ -1024,6 +1108,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     effort: profile.effort,
     schemaMode: options.noOutputSchema || process.env.FT_TASTE_NO_OUTPUT_SCHEMA === '1' ? 'inline' : 'active',
     worklistKeys: built.worklist.map((entry) => entry.assetKey),
+    requestedUnresolved: built.requestedUnresolved,
+    requestedCounts: built.requestedCounts,
     ...(options.dryRun ? { dryRun: true } : {}),
   };
   if (options.dryRun) return summary;

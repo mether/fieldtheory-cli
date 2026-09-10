@@ -201,7 +201,7 @@ test('classify-taste --limit 3 tags at most three assets', async () => {
   assert.equal(result.exitCode, 0);
 });
 
-test('classify-taste --assets restricts to listed keys and rejects unknown keys', async () => {
+test('classify-taste --assets restricts to listed keys and reports unknown keys', async () => {
   const books = [bookmark('b1', [photo('p1'), photo('p2')])];
   const entries = [manifest('tweet-b1', 'p1', '/tmp/tweet-b1-a.jpg'), manifest('tweet-b1', 'p2', '/tmp/tweet-b1-b.jpg')];
   const store = new FakeStore();
@@ -210,10 +210,9 @@ test('classify-taste --assets restricts to listed keys and rejects unknown keys'
     assets: ['tweet-b1-a'],
   });
   assert.equal(result.tagged, 1);
-  await assert.rejects(
-    () => runTasteClassify({ ...classifierOptions({ bookmarks: books as never, manifest: { entries } }), assets: ['missing'] }),
-    /Unknown taste asset key missing/,
-  );
+  const unknown = await runTasteClassify({ ...classifierOptions({ bookmarks: books as never, manifest: { entries } }), assets: ['missing'] });
+  assert.equal(unknown.requestedCounts.unknown, 1);
+  assert.deepEqual(unknown.requestedUnresolved, [{ assetKey: 'missing', reason: 'unknown' }]);
 });
 
 test('search matches taste rows immediately after a tagging run', async () => {

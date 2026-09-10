@@ -888,11 +888,25 @@ export function buildCli() {
     });
     const counts = summary.worklistCounts;
     const suffix = summary.stopReason === 'complete' ? '' : `; stopped at ${summary.stopReason}`;
+    const requestedBucketLabels: Array<[keyof typeof summary.requestedCounts, string]> = [
+      ['skipped', 'skipped'],
+      ['legacyKept', 'legacy kept'],
+      ['current', 'current'],
+      ['parkedVideoPosters', 'parked video posters'],
+      ['notDownloaded', 'not downloaded'],
+      ['unknown', 'unknown'],
+    ];
+    const requestedUnresolvedSuffix = summary.requestedUnresolved.length > 0
+      ? `; ${summary.requestedUnresolved.length} requested keys unresolved: ${requestedBucketLabels
+        .filter(([key]) => summary.requestedCounts[key] > 0)
+        .map(([key, label]) => `${summary.requestedCounts[key]} ${label}`)
+        .join(', ')}`
+      : '';
     process.stderr.write(
       `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.repaired} repaired, `
       + `${summary.skipped} skipped, `
       + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
-      + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
+      + `${counts.videos} video / ${counts.parkedVideos} parked video${requestedUnresolvedSuffix}${suffix}\n`,
     );
     process.stderr.write(`  Taste schema: ${summary.schemaMode}\n`);
     if (summary.costUsd > 0 || summary.inputTokens > 0 || summary.cachedInputTokens > 0 || summary.outputTokens > 0) {
@@ -1572,6 +1586,8 @@ export function buildCli() {
           process.stdout.write(`${JSON.stringify({
             worklistCounts: summary.worklistCounts,
             keys,
+            requestedCounts: summary.requestedCounts,
+            requestedUnresolved: summary.requestedUnresolved,
             engine: resolvedDryRunEngine?.engine ?? null,
             model: resolvedDryRunEngine?.model ?? null,
             effort: resolvedDryRunEngine?.effort ?? null,
