@@ -83,12 +83,14 @@ On first run, `ft sync` extracts your X session from your browser and downloads 
 | `ft classify --regex` | Classify by category using simple regex |
 | `ft classify-domains` | Classify by subject domain only (LLM) |
 | `ft classify --engine <name>` | Override the LLM engine for one run (also works on `ft sync --classify` and `ft classify-domains`) |
-| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract (stills by default; `--include-video` opts clips in); supports bounded dry runs, `--model`, retries, and explicit re-tag flags |
+| `ft classify-taste [options]` | Vision-tag downloaded media against the mack-taste contract (stills by default; `--include-video` opts clips in); defaults to Codex `gpt-5.6-luna` at medium effort; supports bounded dry runs, `--model`, retries, and explicit re-tag flags |
 | `ft taste export [--out <path>]` | Export durable per-asset taste rows as JSONL |
 | `ft taste import <path>` | Restore taste rows from JSONL; legacy corpus imports use `--crosswalk <path> --corpus <path> [--db <path>]` |
 | `ft model` | View or change the default LLM engine |
 
 `taste-skip.json` is a committed JSON array of entries with `path`, `reason`, and `date`; matching media paths are excluded from the taste worklist and reported as skipped. `ft sync --gaps` returns after its media fetch, so those newly downloaded assets are picked up by the next `ft sync --classify` run.
+
+Taste engine settings use flag > environment > default precedence. Set `FT_TASTE_ENGINE`, `FT_TASTE_MODEL`, or `FT_TASTE_EFFORT` to override the `codex` / `gpt-5.6-luna` / `medium` defaults for both `ft classify-taste` and `ft sync --classify`.
 
 ### Knowledge base
 

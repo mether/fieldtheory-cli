@@ -148,7 +148,7 @@ import { formatSeedCandidates, queryRandomSeedCandidates, querySeedCandidates } 
 import { formatSeedOrganization, organizeSeedCandidatesBy } from './seeds-organize.js';
 import { modelOrganizeSeeds } from './seeds-model.js';
 import { saveSeedFromCandidates } from './seeds-save.js';
-import { runTasteClassify, type TasteClassifyOptions } from './taste-classify.js';
+import { runTasteClassify, resolveTasteProfile, type TasteClassifyOptions } from './taste-classify.js';
 import { exportJsonl, importJsonl } from './taste-store.js';
 import { runTasteImport } from './taste-import.js';
 import fs from 'node:fs';
@@ -853,6 +853,10 @@ export function buildCli() {
     return value || undefined;
   }
 
+  function envTasteEngine(): string | undefined {
+    return envTasteSetting('FT_TASTE_ENGINE');
+  }
+
   function envTasteIncludeVideo(): boolean {
     return process.env.FT_TASTE_INCLUDE_VIDEO === '1';
   }
@@ -890,8 +894,9 @@ export function buildCli() {
       + `${counts.videos} video / ${counts.parkedVideos} parked video${suffix}\n`,
     );
     if (summary.costUsd > 0 || summary.inputTokens > 0 || summary.cachedInputTokens > 0 || summary.outputTokens > 0) {
+      const costDigits = summary.costUsd < 1 ? 4 : 2;
       process.stderr.write(
-        `  Taste cost: $${summary.costUsd.toFixed(2)} `
+        `  Taste cost: $${summary.costUsd.toFixed(costDigits)} `
         + `(tokens: ${summary.inputTokens} input / ${summary.cachedInputTokens} cached / ${summary.outputTokens} output)\n`,
       );
     }
@@ -1102,6 +1107,7 @@ export function buildCli() {
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
+                ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1258,6 +1264,7 @@ export function buildCli() {
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
+                ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
                 includeVideo: envTasteIncludeVideo(),
               });
             } catch (error) {
@@ -1512,21 +1519,21 @@ export function buildCli() {
     .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
     .option('--dry-run', 'Print worklist counts without invoking an engine', false)
     .option('--json', 'Print dry-run counts and worklist keys as JSON', false)
-    .option('--model <name>', 'Model alias/name passed to the taste vision engine')
-    .option('--effort <level>', 'Reasoning effort passed to the taste vision engine')
+    .option('--model <name>', 'Model passed to the taste vision engine (default: gpt-5.6-luna)')
+    .option('--effort <level>', 'Reasoning effort (default: medium)')
     .option('--retag-stale', 'Include rows whose vocabulary hash is stale', false)
     .option('--retag-legacy', 'Include legacy corpus rows', false)
     .option('--retry-unknown', 'Retry attempts with no recorded result', false)
     .option('--include-video', 'Include downloaded video clips (default: stills only)', false)
-    .addOption(engineOption())
+    .addOption(new Option('--engine <name>', 'Taste vision engine (default: codex)'))
     .action(safe(async (options) => {
       if (!requireData()) return;
       const assets = options.assets ? readTasteAssetList(String(options.assets)) : undefined;
       const model = options.model ? String(options.model).trim() : undefined;
       const effort = options.effort ? String(options.effort).trim() : undefined;
-      const resolvedDryRunEngine = options.dryRun && options.json
-        ? await resolveEngine({
-          ...(options.engine ? { override: String(options.engine) } : {}),
+      const resolvedDryRunEngine = options.dryRun
+        ? resolveTasteProfile({
+          ...(options.engine ? { engine: String(options.engine) } : {}),
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
         })
@@ -1551,10 +1558,14 @@ export function buildCli() {
           process.stdout.write(`${JSON.stringify({
             worklistCounts: summary.worklistCounts,
             keys,
-            engine: resolvedDryRunEngine?.name ?? null,
+            engine: resolvedDryRunEngine?.engine ?? null,
             model: resolvedDryRunEngine?.model ?? null,
+            effort: resolvedDryRunEngine?.effort ?? null,
           })}\n`);
         } else {
+          if (resolvedDryRunEngine) {
+            process.stdout.write(`Engine: ${resolvedDryRunEngine.label}\n`);
+          }
           process.stdout.write(
             `Worklist: ${summary.worklistCounts.stills} still, ${summary.worklistCounts.videos} video, `
             + `${summary.worklistCounts.parkedVideos} parked video, `

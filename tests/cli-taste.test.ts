@@ -7,7 +7,7 @@ import path from 'node:path';
 import { buildCli } from '../src/cli.js';
 import { buildIndex, searchBookmarks } from '../src/bookmarks-db.js';
 import { closeTasteStore, flushTasteStore, upsertRows } from '../src/taste-store.js';
-import { runTasteClassify, type TasteClassifyOptions } from '../src/taste-classify.js';
+import { resolveTasteProfile, runTasteClassify, type TasteClassifyOptions } from '../src/taste-classify.js';
 
 function bookmark(id: string, mediaObjects: unknown[], text = `bookmark ${id}`): Record<string, unknown> {
   return {
@@ -80,6 +80,67 @@ test('taste commands expose classify-taste flags and export/import subcommands',
   assert.ok(taste);
   assert.ok(taste.commands.some((command) => command.name() === 'export'));
   assert.ok(taste.commands.some((command) => command.name() === 'import'));
+});
+
+test('taste profile defaults to luna medium on codex', () => {
+  const previous = {
+    engine: process.env.FT_TASTE_ENGINE,
+    model: process.env.FT_TASTE_MODEL,
+    effort: process.env.FT_TASTE_EFFORT,
+  };
+  delete process.env.FT_TASTE_ENGINE;
+  delete process.env.FT_TASTE_MODEL;
+  delete process.env.FT_TASTE_EFFORT;
+  try {
+    assert.deepEqual(resolveTasteProfile({}), {
+      engine: 'codex', model: 'gpt-5.6-luna', effort: 'medium',
+      label: 'codex/gpt-5.6-luna/effort=medium',
+    });
+  } finally {
+    if (previous.engine === undefined) delete process.env.FT_TASTE_ENGINE; else process.env.FT_TASTE_ENGINE = previous.engine;
+    if (previous.model === undefined) delete process.env.FT_TASTE_MODEL; else process.env.FT_TASTE_MODEL = previous.model;
+    if (previous.effort === undefined) delete process.env.FT_TASTE_EFFORT; else process.env.FT_TASTE_EFFORT = previous.effort;
+  }
+});
+
+test('taste profile environment settings override defaults', () => {
+  const previous = {
+    engine: process.env.FT_TASTE_ENGINE,
+    model: process.env.FT_TASTE_MODEL,
+    effort: process.env.FT_TASTE_EFFORT,
+  };
+  process.env.FT_TASTE_ENGINE = 'claude';
+  process.env.FT_TASTE_MODEL = 'sonnet';
+  process.env.FT_TASTE_EFFORT = 'high';
+  try {
+    assert.deepEqual(resolveTasteProfile({}), {
+      engine: 'claude', model: 'sonnet', effort: 'high', label: 'claude/sonnet/effort=high',
+    });
+  } finally {
+    if (previous.engine === undefined) delete process.env.FT_TASTE_ENGINE; else process.env.FT_TASTE_ENGINE = previous.engine;
+    if (previous.model === undefined) delete process.env.FT_TASTE_MODEL; else process.env.FT_TASTE_MODEL = previous.model;
+    if (previous.effort === undefined) delete process.env.FT_TASTE_EFFORT; else process.env.FT_TASTE_EFFORT = previous.effort;
+  }
+});
+
+test('taste profile flags override environment settings', () => {
+  const previous = {
+    engine: process.env.FT_TASTE_ENGINE,
+    model: process.env.FT_TASTE_MODEL,
+    effort: process.env.FT_TASTE_EFFORT,
+  };
+  process.env.FT_TASTE_ENGINE = 'claude';
+  process.env.FT_TASTE_MODEL = 'sonnet';
+  process.env.FT_TASTE_EFFORT = 'high';
+  try {
+    assert.deepEqual(resolveTasteProfile({ engine: 'codex', model: 'gpt-5.6-luna', effort: 'medium' }), {
+      engine: 'codex', model: 'gpt-5.6-luna', effort: 'medium', label: 'codex/gpt-5.6-luna/effort=medium',
+    });
+  } finally {
+    if (previous.engine === undefined) delete process.env.FT_TASTE_ENGINE; else process.env.FT_TASTE_ENGINE = previous.engine;
+    if (previous.model === undefined) delete process.env.FT_TASTE_MODEL; else process.env.FT_TASTE_MODEL = previous.model;
+    if (previous.effort === undefined) delete process.env.FT_TASTE_EFFORT; else process.env.FT_TASTE_EFFORT = previous.effort;
+  }
 });
 
 test('classify-taste dry-run JSON output includes worklist keys', () => {

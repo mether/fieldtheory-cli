@@ -47,6 +47,10 @@ const FAILURE_CIRCUIT = 12;
 const DEFAULT_MAX_ASSETS = 200;
 const DEFAULT_MAX_COST_USD = 5.00;
 
+export const DEFAULT_TASTE_ENGINE = 'codex';
+export const DEFAULT_TASTE_MODEL = 'gpt-5.6-luna';
+export const DEFAULT_TASTE_EFFORT = 'medium';
+
 export interface TasteManifestEntry {
   bookmarkId?: string;
   bookmark_id?: string;
@@ -248,9 +252,37 @@ export interface TasteClassifySummary {
   stopDetail?: string;
   lastError?: string;
   worklistCounts: WorklistCounts;
+  engine: string;
+  model: string;
+  effort: string;
   /** Exact post-join asset keys for dry-run consumers (calibration/QA). */
   worklistKeys?: string[];
   dryRun?: boolean;
+}
+
+export interface TasteEngineProfile {
+  engine: string;
+  model: string;
+  effort: string;
+  label: string;
+}
+
+function cleanTasteSetting(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+/** Resolve taste-specific defaults; generic classifier preferences do not apply. */
+export function resolveTasteProfile(options: Pick<TasteClassifyOptions, 'engine' | 'model' | 'effort'> = {}): TasteEngineProfile {
+  const optionEngine = typeof options.engine === 'string' ? cleanTasteSetting(options.engine) : undefined;
+  const objectEngine = options.engine && typeof options.engine === 'object' && 'name' in options.engine
+    ? cleanTasteSetting((options.engine as ResolvedEngine).name)
+    : undefined;
+  const engine = optionEngine ?? objectEngine ?? cleanTasteSetting(process.env.FT_TASTE_ENGINE) ?? DEFAULT_TASTE_ENGINE;
+  const model = cleanTasteSetting(options.model) ?? cleanTasteSetting(process.env.FT_TASTE_MODEL) ?? DEFAULT_TASTE_MODEL;
+  const effort = cleanTasteSetting(options.effort) ?? cleanTasteSetting(process.env.FT_TASTE_EFFORT) ?? DEFAULT_TASTE_EFFORT;
+  return { engine, model, effort, label: `${engine}/${model}/effort=${effort}` };
 }
 
 function valueString(value: unknown): string | undefined {
@@ -726,6 +758,7 @@ function summaryCounts(worklist: WorklistResult): WorklistCounts {
 export async function runTasteClassify(options: TasteClassifyOptions = {}): Promise<TasteClassifySummary> {
   const input = await resolveInput(options);
   const contract = await loadContract(options);
+  const profile = resolveTasteProfile(options);
   const hashes = contractHashes(contract);
   const vocabularyHash = options.vocabularyHash ?? hashes.vocabulary;
   const promptHash = hashes.prompt;
@@ -807,6 +840,9 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     exitCode: 0,
     failureStreak: 0,
     worklistCounts: summaryCounts(built),
+    engine: profile.engine,
+    model: profile.model,
+    effort: profile.effort,
     worklistKeys: built.worklist.map((entry) => entry.assetKey),
     ...(options.dryRun ? { dryRun: true } : {}),
   };
@@ -885,9 +921,9 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       }
       const result = normalizeEngineResult(await runEngine(engineEntry, {
         contract,
-        model: options.model,
-        effort: options.effort,
-        engine: typeof options.engine === 'string' ? options.engine : undefined,
+        model: profile.model,
+        effort: profile.effort,
+        engine: profile.engine,
       }));
       summary.costUsd += result.costUsd;
       if (!result.ok || !result.record) {
@@ -929,8 +965,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
           vocabulary_sha256: vocabularyHash,
           prompt_sha256: promptHash,
           lineage: 'arrival',
-          engine: result.engine ?? (typeof options.engine === 'string' ? options.engine : 'claude'),
-          model: options.model ?? null,
+          engine: result.engine ?? profile.label,
+          model: profile.model,
           cost_usd: result.costUsd,
           usage: result.usage ?? null,
           cost_source: result.costSource ?? null,
