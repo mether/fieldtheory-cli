@@ -842,6 +842,22 @@ export function buildCli() {
     return parsed;
   }
 
+  function parseTasteRatio(value: string): number {
+    const parsed = Number(value);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+      throw new InvalidArgumentError('value must be between 0 and 1');
+    }
+    return parsed;
+  }
+
+  function parseTasteBreakerCount(value: string): number {
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new InvalidArgumentError('value must be a non-negative integer');
+    }
+    return parsed;
+  }
+
   function envTasteCeiling(name: string): number | undefined {
     const raw = process.env[name];
     return raw == null || raw.trim() === '' ? undefined : parseTasteCeiling(raw);
@@ -904,11 +920,21 @@ export function buildCli() {
         .map(([key, label]) => `${summary.requestedCounts[key]} ${label}`)
         .join(', ')}`
       : '';
+    if (summary.skippedDueToLock) {
+      process.stderr.write(`Taste: skipped — another classify-taste run is active (pid ${summary.lockPid} since ${summary.lockStartedAt})\n`);
+      return summary;
+    }
+    if (summary.breakers !== 'ok') {
+      process.stderr.write(`Taste: aborted — ${summary.breakers.slice('aborted: '.length)}\n`);
+    }
     process.stderr.write(
       `  Taste: ${summary.tagged} tagged, ${summary.failed} failed, ${summary.repaired} repaired, `
       + `${summary.skipped} skipped, `
       + `${summary.stale} stale, ${summary.unknown} unknown; worklist ${counts.stills} still / `
-      + `${counts.videos} video / ${counts.parkedVideos} parked video${requestedUnresolvedSuffix}${suffix}\n`,
+      + `${counts.videos} video / ${counts.parkedVideos} parked video${requestedUnresolvedSuffix}${suffix}; `
+      + `breakers: ${summary.breakers}; window failure rate: ${(summary.windowFailureRate * 100).toFixed(1)}%; `
+      + `off-topic share: ${(summary.windowOffTopicShare * 100).toFixed(1)}%; `
+      + `cost/still: $${summary.windowCostPerSucceededStill.toFixed(4)}\n`,
     );
     process.stderr.write(`  Taste schema: ${summary.schemaMode}\n`);
     if (summary.costUsd > 0 || summary.inputTokens > 0 || summary.cachedInputTokens > 0 || summary.outputTokens > 0) {
@@ -946,6 +972,12 @@ export function buildCli() {
     .option('--yes', 'Skip confirmation prompts', false)
     .option('--classify', 'Classify categories and domains, then run the taste vision pass after syncing media', false)
     .option('--concurrency <n>', 'Max concurrent taste vision calls (default: 1; cost ceiling may overshoot by up to n-1 assets)', parsePositiveInteger)
+    .option('--abort-consecutive-failures <n>', 'Abort taste after N consecutive failed results', parseTasteBreakerCount)
+    .option('--abort-failure-rate <x>', 'Abort taste when the recent failure rate exceeds this ratio', parseTasteRatio)
+    .option('--abort-stall-seconds <s>', 'Abort taste when calls stall for S seconds', parseTasteCeiling)
+    .option('--expected-cost-usd <x>', 'Expected taste cost per succeeded still', parseTasteCeiling)
+    .option('--abort-off-topic-share <x>', 'Abort taste when recent off-topic share exceeds this ratio', parseTasteRatio)
+    .option('--no-abort', 'Disable all taste circuit breakers')
     .option('--no-taste', 'Skip the taste vision pass (category and domain classification still run)')
     .option('--no-repair', 'Disable one-run taste repair retries after contract validation failures')
     .option('--no-media', 'Skip downloading media assets after syncing (default: media is downloaded)')
@@ -1126,6 +1158,12 @@ export function buildCli() {
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
                 ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
+                ...(options.abortConsecutiveFailures != null ? { abortConsecutiveFailures: Number(options.abortConsecutiveFailures) } : {}),
+                ...(options.abortFailureRate != null ? { abortFailureRate: Number(options.abortFailureRate) } : {}),
+                ...(options.abortStallSeconds != null ? { abortStallSeconds: Number(options.abortStallSeconds) } : {}),
+                ...(options.expectedCostUsd != null ? { expectedCostUsd: Number(options.expectedCostUsd) } : {}),
+                ...(options.abortOffTopicShare != null ? { abortOffTopicShare: Number(options.abortOffTopicShare) } : {}),
+                ...(options.abort === false ? { noAbort: true } : {}),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
@@ -1285,6 +1323,12 @@ export function buildCli() {
                 maxAssets: envTasteCeiling('FT_TASTE_MAX_ASSETS'),
                 maxCostUsd: envTasteCeiling('FT_TASTE_MAX_COST_USD'),
                 ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
+                ...(options.abortConsecutiveFailures != null ? { abortConsecutiveFailures: Number(options.abortConsecutiveFailures) } : {}),
+                ...(options.abortFailureRate != null ? { abortFailureRate: Number(options.abortFailureRate) } : {}),
+                ...(options.abortStallSeconds != null ? { abortStallSeconds: Number(options.abortStallSeconds) } : {}),
+                ...(options.expectedCostUsd != null ? { expectedCostUsd: Number(options.expectedCostUsd) } : {}),
+                ...(options.abortOffTopicShare != null ? { abortOffTopicShare: Number(options.abortOffTopicShare) } : {}),
+                ...(options.abort === false ? { noAbort: true } : {}),
                 model: envTasteSetting('FT_TASTE_MODEL'),
                 effort: envTasteSetting('FT_TASTE_EFFORT'),
                 ...(engineOverride ? {} : (envTasteEngine() ? { engine: envTasteEngine() } : {})),
@@ -1541,6 +1585,12 @@ export function buildCli() {
     .option('--assets <json>', 'JSON file containing the exact asset keys to tag')
     .option('--max-assets <n>', 'Per-run asset ceiling', parseTasteCeiling)
     .option('--max-cost-usd <x>', 'Per-run cost ceiling in USD', parseTasteCeiling)
+    .option('--abort-consecutive-failures <n>', 'Abort after N consecutive failed results (default: 5; FT_TASTE_ABORT_CONSECUTIVE)', parseTasteBreakerCount)
+    .option('--abort-failure-rate <x>', 'Abort when the last 40 results exceed this failure rate (default: 0.25)', parseTasteRatio)
+    .option('--abort-stall-seconds <s>', 'Abort when in-flight calls stall for S seconds (default: 900)', parseTasteCeiling)
+    .option('--expected-cost-usd <x>', 'Expected cost per succeeded still for pace checking (default: 0.005)', parseTasteCeiling)
+    .option('--abort-off-topic-share <x>', 'Abort when recent succeeded off-topic share exceeds this ratio (default: 0.5)', parseTasteRatio)
+    .option('--no-abort', 'Disable all taste circuit breakers')
     .option('--concurrency <n>', 'Max concurrent taste vision calls (default: 1; FT_TASTE_CONCURRENCY; cost ceiling may overshoot by up to n-1 assets)', parsePositiveInteger)
     .option('--dry-run', 'Print worklist counts without invoking an engine', false)
     .option('--json', 'Print dry-run counts and worklist keys as JSON', false)
@@ -1570,6 +1620,12 @@ export function buildCli() {
         ...(options.limit != null ? { limit: Number(options.limit) } : {}),
         ...(options.maxAssets != null ? { maxAssets: Number(options.maxAssets) } : {}),
         ...(options.maxCostUsd != null ? { maxCostUsd: Number(options.maxCostUsd) } : {}),
+        ...(options.abortConsecutiveFailures != null ? { abortConsecutiveFailures: Number(options.abortConsecutiveFailures) } : {}),
+        ...(options.abortFailureRate != null ? { abortFailureRate: Number(options.abortFailureRate) } : {}),
+        ...(options.abortStallSeconds != null ? { abortStallSeconds: Number(options.abortStallSeconds) } : {}),
+        ...(options.expectedCostUsd != null ? { expectedCostUsd: Number(options.expectedCostUsd) } : {}),
+        ...(options.abortOffTopicShare != null ? { abortOffTopicShare: Number(options.abortOffTopicShare) } : {}),
+        ...(options.abort === false ? { noAbort: true } : {}),
         ...(options.concurrency != null ? { concurrency: Number(options.concurrency) } : {}),
         ...(options.dryRun ? { dryRun: true } : {}),
         ...(options.retagStale ? { retagStale: true } : {}),
@@ -1593,6 +1649,10 @@ export function buildCli() {
             engine: resolvedDryRunEngine?.engine ?? null,
             model: resolvedDryRunEngine?.model ?? null,
             effort: resolvedDryRunEngine?.effort ?? null,
+            breakers: summary.breakers,
+            windowFailureRate: summary.windowFailureRate,
+            windowOffTopicShare: summary.windowOffTopicShare,
+            windowCostPerSucceededStill: summary.windowCostPerSucceededStill,
           })}\n`);
         } else {
           if (resolvedDryRunEngine) {
@@ -1604,6 +1664,8 @@ export function buildCli() {
             + `${summary.worklistCounts.pendingMp4} pending mp4; ${summary.worklistCounts.skippedProfile} profile skipped.\n`,
           );
         }
+      } else if (options.json && !summary.skippedDueToLock) {
+        process.stdout.write(`${JSON.stringify(summary)}\n`);
       }
     }));
 

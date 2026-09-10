@@ -7,8 +7,10 @@
  */
 
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { bookmarkMediaManifestPath, bookmarkFramesDir, twitterBookmarksCachePath, twitterBookmarksIndexPath } from './paths.js';
+import { bookmarkMediaManifestPath, bookmarkFramesDir, dataDir, twitterBookmarksCachePath, twitterBookmarksIndexPath } from './paths.js';
 import { readJson, readJsonLines } from './fs.js';
 import { openDb } from './db.js';
 import { ensureTasteSchema } from './bookmarks-db.js';
@@ -51,7 +53,14 @@ import {
 import type { ResolvedEngine } from './engine.js';
 import type { BookmarkMediaObject, BookmarkRecord, QuotedTweetSnapshot } from './types.js';
 
-const FAILURE_CIRCUIT = 12;
+const FAILURE_CIRCUIT = 5;
+const FAILURE_WINDOW = 40;
+const FAILURE_WINDOW_MINIMUM = 20;
+const DEFAULT_ABORT_CONSECUTIVE_FAILURES = 5;
+const DEFAULT_ABORT_FAILURE_RATE = 0.25;
+const DEFAULT_ABORT_STALL_SECONDS = 900;
+const DEFAULT_EXPECTED_COST_USD = 0.005;
+const DEFAULT_ABORT_OFF_TOPIC_SHARE = 0.5;
 const DEFAULT_MAX_ASSETS = 200;
 const DEFAULT_MAX_COST_USD = 5.00;
 
@@ -281,6 +290,18 @@ export interface TasteClassifyOptions extends BuildWorklistOptions {
   skipListPath?: string;
   /** An alternate output directory for extracted frame files. */
   framesDir?: string;
+  /** Abort after this many consecutive non-successful result outcomes (0 disables). */
+  abortConsecutiveFailures?: number;
+  /** Abort when the recent result failure rate exceeds this ratio (0 disables). */
+  abortFailureRate?: number;
+  /** Abort when no result completes for this many seconds while work is in flight (0 disables). */
+  abortStallSeconds?: number;
+  /** Expected provider cost per successful asset, used by the cost-pace breaker (0 disables). */
+  expectedCostUsd?: number;
+  /** Abort when the recent successful records' off-topic share exceeds this ratio (0 disables). */
+  abortOffTopicShare?: number;
+  /** Disable all failure and quality breakers. */
+  noAbort?: boolean;
 }
 
 export interface TasteContractLike {
@@ -319,6 +340,15 @@ export interface TasteClassifySummary {
   requestedUnresolved: RequestedAssetUnresolved[];
   requestedCounts: RequestedAssetCounts;
   dryRun?: boolean;
+  /** `true` when an active classify-taste lock caused this invocation to skip. */
+  skippedDueToLock?: boolean;
+  lockPid?: number;
+  lockStartedAt?: string;
+  breakers: 'ok' | `aborted: ${string}`;
+  breakerStatus: 'ok' | `aborted: ${string}`;
+  windowFailureRate: number;
+  windowOffTopicShare: number;
+  windowCostPerSucceededStill: number;
 }
 
 export interface TasteEngineProfile {
@@ -973,6 +1003,192 @@ function finiteLimit(value: number | undefined, fallback: number): number {
   return value;
 }
 
+function envFiniteLimit(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === '') return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) throw new Error(`${name} must be finite and non-negative.`);
+  return parsed;
+}
+
+function ratioLimit(value: number | undefined, envName: string, fallback: number): number {
+  const configured = value ?? (process.env[envName] == null || process.env[envName]!.trim() === ''
+    ? fallback
+    : Number(process.env[envName]));
+  if (!Number.isFinite(configured) || configured < 0 || configured > 1) {
+    throw new Error(`${envName} must be between 0 and 1.`);
+  }
+  return configured;
+}
+
+interface TasteBreakerConfig {
+  consecutiveFailures: number;
+  failureRate: number;
+  stallSeconds: number;
+  expectedCostUsd: number;
+  offTopicShare: number;
+  noAbort: boolean;
+}
+
+function breakerConfig(options: TasteClassifyOptions): TasteBreakerConfig {
+  const consecutiveRaw = options.abortConsecutiveFailures
+    ?? envFiniteLimit('FT_TASTE_ABORT_CONSECUTIVE', DEFAULT_ABORT_CONSECUTIVE_FAILURES);
+  if (!Number.isInteger(consecutiveRaw) || consecutiveRaw < 0) {
+    throw new Error('Taste consecutive-failure breaker must be a non-negative integer.');
+  }
+  const stallSeconds = finiteLimit(
+    options.abortStallSeconds,
+    envFiniteLimit('FT_TASTE_ABORT_STALL', DEFAULT_ABORT_STALL_SECONDS),
+  );
+  const expectedCostUsd = finiteLimit(
+    options.expectedCostUsd,
+    envFiniteLimit('FT_TASTE_EXPECTED_COST_USD', DEFAULT_EXPECTED_COST_USD),
+  );
+  return {
+    consecutiveFailures: consecutiveRaw,
+    failureRate: ratioLimit(options.abortFailureRate, 'FT_TASTE_ABORT_FAILURE_RATE', DEFAULT_ABORT_FAILURE_RATE),
+    stallSeconds,
+    expectedCostUsd,
+    offTopicShare: ratioLimit(options.abortOffTopicShare, 'FT_TASTE_ABORT_OFF_TOPIC_SHARE', DEFAULT_ABORT_OFF_TOPIC_SHARE),
+    noAbort: options.noAbort ?? process.env.FT_TASTE_NO_ABORT === '1',
+  };
+}
+
+interface TasteRunLock {
+  path: string;
+  pid: number;
+  startedAt: string;
+  release: () => void;
+}
+
+interface TasteLockPayload {
+  pid: number;
+  startedAt: string;
+  host: string;
+}
+
+function lockDirectory(options: TasteClassifyOptions): string | undefined {
+  if (options.dbPath) return path.dirname(path.resolve(options.dbPath));
+  // Fixture stores intentionally do not acquire the operator's default lock;
+  // integration tests can opt into the lock by setting FT_DATA_DIR.
+  if (options.store && !process.env.FT_DATA_DIR) return undefined;
+  return dataDir();
+}
+
+function pidIsAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function lockPayload(value: unknown): TasteLockPayload | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const object = value as Record<string, unknown>;
+  const pid = Number(object.pid);
+  const startedAt = valueString(object.startedAt ?? object.started_at);
+  const host = valueString(object.host);
+  if (!Number.isInteger(pid) || pid <= 0 || !startedAt || !host) return undefined;
+  return { pid, startedAt, host };
+}
+
+function successesIn(window: Array<{ succeeded: boolean }>): number {
+  return window.reduce((count, result) => count + (result.succeeded ? 1 : 0), 0);
+}
+
+function formatSeconds(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+function acquireTasteRunLock(options: TasteClassifyOptions, clock: () => number): {
+  lock?: TasteRunLock;
+  active?: TasteLockPayload;
+  reclaimed?: TasteLockPayload;
+} {
+  const directory = lockDirectory(options);
+  if (!directory) return {};
+  const lockPath = path.join(directory, 'taste-classify.lock');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const payload: TasteLockPayload = {
+    pid: process.pid,
+    startedAt: new Date(clock()).toISOString(),
+    host: os.hostname(),
+  };
+  let reclaimed: TasteLockPayload | undefined;
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, `${JSON.stringify(payload)}\n`, 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return {
+        lock: {
+          path: lockPath,
+          pid: payload.pid,
+          startedAt: payload.startedAt,
+          release: () => {
+            try { fs.unlinkSync(lockPath); } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+            }
+          },
+        },
+        reclaimed,
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let existing: TasteLockPayload | undefined;
+      try {
+        existing = lockPayload(JSON.parse(fs.readFileSync(lockPath, 'utf8')) as unknown);
+      } catch { /* malformed or disappearing locks are safe to reclaim */ }
+      if (existing && pidIsAlive(existing.pid)) return { active: existing };
+      reclaimed = existing;
+      try { fs.unlinkSync(lockPath); } catch (unlinkError) {
+        if ((unlinkError as NodeJS.ErrnoException).code !== 'ENOENT') throw unlinkError;
+      }
+    }
+  }
+}
+
+function skippedSummary(options: TasteClassifyOptions, active: TasteLockPayload): TasteClassifySummary {
+  const profile = resolveTasteProfile(options);
+  return {
+    tagged: 0,
+    failed: 0,
+    repaired: 0,
+    skipped: 0,
+    stale: 0,
+    unknown: 0,
+    stopReason: 'complete',
+    costUsd: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    skipProposals: [],
+    exitCode: 0,
+    failureStreak: 0,
+    worklistCounts: { stills: 0, videos: 0, parkedVideos: 0, pendingMp4: 0, quoted: 0, skippedProfile: 0 },
+    engine: profile.engine,
+    model: profile.model,
+    effort: profile.effort,
+    schemaMode: 'active',
+    requestedUnresolved: [],
+    requestedCounts: { worklisted: 0, skipped: 0, legacyKept: 0, staleKept: 0, current: 0, parkedVideoPosters: 0, parkedVideos: 0, notDownloaded: 0, unknown: 0 },
+    skippedDueToLock: true,
+    lockPid: active.pid,
+    lockStartedAt: active.startedAt,
+    breakers: 'ok',
+    breakerStatus: 'ok',
+    windowFailureRate: 0,
+    windowOffTopicShare: 0,
+    windowCostPerSucceededStill: 0,
+  };
+}
+
 function tasteConcurrency(value: number | undefined): number {
   const raw = value == null ? process.env.FT_TASTE_CONCURRENCY : undefined;
   const parsed = value ?? (raw == null || raw.trim() === '' ? 1 : Number(raw));
@@ -1029,6 +1245,22 @@ function createTasteWriteQueue(): TasteWriteQueue {
 
 /** Run the bounded, durable arrival-time tagging loop. */
 export async function runTasteClassify(options: TasteClassifyOptions = {}): Promise<TasteClassifySummary> {
+  const clock = options.clock ?? (() => Date.now());
+  const acquired = acquireTasteRunLock(options, clock);
+  if (acquired.active) return skippedSummary(options, acquired.active);
+  if (acquired.reclaimed) {
+    process.stderr.write(`  Taste: reclaimed stale lock (pid ${acquired.reclaimed.pid} since ${acquired.reclaimed.startedAt})\n`);
+  }
+  if (!acquired.lock) return runTasteClassifyUnlocked(options);
+  try {
+    return await runTasteClassifyUnlocked(options);
+  } finally {
+    acquired.lock.release();
+  }
+}
+
+async function runTasteClassifyUnlocked(options: TasteClassifyOptions): Promise<TasteClassifySummary> {
+  const breakers = breakerConfig(options);
   const input = await resolveInput(options);
   const contract = await loadContract(options);
   const profile = resolveTasteProfile(options);
@@ -1122,6 +1354,11 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
     worklistKeys: built.worklist.map((entry) => entry.assetKey),
     requestedUnresolved: built.requestedUnresolved,
     requestedCounts: built.requestedCounts,
+    breakers: 'ok',
+    breakerStatus: 'ok',
+    windowFailureRate: 0,
+    windowOffTopicShare: 0,
+    windowCostPerSucceededStill: 0,
     ...(options.dryRun ? { dryRun: true } : {}),
   };
   if (options.dryRun) return summary;
@@ -1136,10 +1373,87 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   let nextCandidate = 0;
   let startedAssets = 0;
   let stopped = false;
+  let circuitReason: string | undefined;
+  let lastResultCompletedAt = (options.clock ?? (() => Date.now()))();
+  let inFlight = 0;
+  let stallTimer: ReturnType<typeof setInterval> | undefined;
+  const outcomeWindow: Array<{ succeeded: boolean; costUsd: number; offTopic: boolean }> = [];
+
+  const updateWindowSummary = (): void => {
+    const resultCount = outcomeWindow.length;
+    const failures = outcomeWindow.filter((result) => !result.succeeded).length;
+    const successes = outcomeWindow.filter((result) => result.succeeded);
+    const offTopic = successes.filter((result) => result.offTopic).length;
+    const totalCost = outcomeWindow.reduce((sum, result) => sum + result.costUsd, 0);
+    summary.windowFailureRate = resultCount > 0 ? failures / resultCount : 0;
+    summary.windowOffTopicShare = successes.length > 0 ? offTopic / successes.length : 0;
+    summary.windowCostPerSucceededStill = successes.length > 0
+      ? Number((totalCost / successes.length).toFixed(12))
+      : 0;
+  };
+
+  const tripBreaker = (reason: string, index = nextOutcome - 1): void => {
+    if (stopped && circuitReason) return;
+    circuitReason = reason;
+    summary.stopReason = 'circuit';
+    summary.exitCode = 1;
+    summary.stopDetail = reason;
+    summary.breakers = `aborted: ${reason}`;
+    summary.breakerStatus = `aborted: ${reason}`;
+    summary.lastError = reason;
+    circuitIndex = index;
+    stopped = true;
+  };
+
+  const observeOutcome = (outcome: AssetOutcome): void => {
+    outcomeWindow.push({
+      succeeded: outcome.status === 'tagged',
+      costUsd: outcome.costUsd,
+      offTopic: outcome.status === 'tagged' && outcome.relevance !== 'design_relevant',
+    });
+    if (outcomeWindow.length > FAILURE_WINDOW) outcomeWindow.shift();
+    updateWindowSummary();
+    lastResultCompletedAt = (options.clock ?? (() => Date.now()))();
+    if (breakers.noAbort || outcomeWindow.length < FAILURE_WINDOW_MINIMUM) return;
+    if (breakers.failureRate > 0 && summary.windowFailureRate > breakers.failureRate) {
+      tripBreaker(`failure rate ${(summary.windowFailureRate * 100).toFixed(1)}% exceeds ${(breakers.failureRate * 100).toFixed(1)}%`);
+      return;
+    }
+    if (breakers.offTopicShare > 0 && summary.windowOffTopicShare > breakers.offTopicShare) {
+      tripBreaker(`off-topic share ${(summary.windowOffTopicShare * 100).toFixed(1)}% exceeds ${(breakers.offTopicShare * 100).toFixed(1)}%`);
+      return;
+    }
+    const costThreshold = breakers.expectedCostUsd * 3;
+    const costTolerance = Math.max(1e-12, Math.abs(costThreshold) * 1e-10);
+    if (breakers.expectedCostUsd > 0 && successesIn(outcomeWindow) > 0
+        && summary.windowCostPerSucceededStill > costThreshold + costTolerance) {
+      tripBreaker(`cost per succeeded still $${summary.windowCostPerSucceededStill.toFixed(4)} exceeds $${(breakers.expectedCostUsd * 3).toFixed(4)}`);
+    }
+  };
+
+  const startStallWatch = (): void => {
+    if (breakers.noAbort || breakers.stallSeconds <= 0 || stallTimer) return;
+    const intervalMs = Math.min(1000, Math.max(10, breakers.stallSeconds * 1000 / 10));
+    stallTimer = setInterval(() => {
+      if (!stopped && inFlight > 0) {
+        const elapsed = ((options.clock ?? (() => Date.now()))() - lastResultCompletedAt) / 1000;
+        if (elapsed >= breakers.stallSeconds) {
+          tripBreaker(`stall for ${formatSeconds(elapsed)}s without a completed result`);
+        }
+      }
+    }, intervalMs);
+    stallTimer.unref?.();
+  };
+
+  const stopStallWatch = (): void => {
+    if (stallTimer) clearInterval(stallTimer);
+    stallTimer = undefined;
+  };
 
   type AssetOutcome = {
     entry: TasteWorklistEntry;
     status: 'tagged' | 'failed';
+    relevance?: string;
     costUsd: number;
     resultCostUsd: number;
     usage?: VisionUsage;
@@ -1343,6 +1657,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       outcome = {
         entry,
         status: 'tagged',
+        relevance: valueString(record.relevance),
         costUsd: totalCostUsd,
         resultCostUsd: totalCostUsd,
         usage,
@@ -1382,6 +1697,7 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   };
 
   const applyOutcome = (index: number, outcome: AssetOutcome): void => {
+    observeOutcome(outcome);
     // Workers may already have started a few assets when the ordered result
     // stream trips the circuit. They still finish and persist their provider
     // outcomes, but they are outside the sequential run's summary boundary.
@@ -1412,13 +1728,8 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
       streak = 0;
       summary.failureStreak = 0;
     }
-    if (streak >= FAILURE_CIRCUIT) {
-      summary.stopReason = 'circuit';
-      summary.exitCode = 1;
-      summary.stopDetail = `${FAILURE_CIRCUIT} consecutive failures`;
-      summary.lastError = attemptedFailures.get(outcome.entry.assetKey)?.reason;
-      circuitIndex = index;
-      stopped = true;
+    if (!breakers.noAbort && breakers.consecutiveFailures > 0 && streak >= breakers.consecutiveFailures) {
+      tripBreaker(`${breakers.consecutiveFailures} consecutive failures`, index);
     }
   };
 
@@ -1477,16 +1788,36 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   };
 
   if (concurrency > 1) process.stderr.write(`  ${concurrency} in flight\n`);
+  const onSignal = (signal: NodeJS.Signals): void => {
+    tripBreaker(`received ${signal}`);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   const worker = async (): Promise<void> => {
     while (true) {
       const claimed = claimCandidate();
       if (!claimed) return;
-      const outcome = await runAsset(claimed.entry);
+      inFlight += 1;
+      startStallWatch();
+      let outcome: AssetOutcome;
+      try {
+        outcome = await runAsset(claimed.entry);
+      } catch (error) {
+        outcome = appendFailure(claimed.entry, 'spawn', error instanceof Error ? error.message : String(error));
+      } finally {
+        inFlight -= 1;
+      }
       await applyOutcomeInOrder(claimed.index, outcome);
     }
   };
   const workerCount = Math.min(concurrency, Math.max(candidates.length, 1));
-  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    stopStallWatch();
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  }
 
   if (!stopped && startedAssets >= maxAssets && startedAssets < candidates.length) {
     summary.stopReason = 'max_assets';

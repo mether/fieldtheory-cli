@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildWorklist,
   repairPrompt,
@@ -541,6 +544,11 @@ test('twelve consecutive failures trip the circuit with a non-zero exit', async 
   const entries = books.map((book, i) => manifest(`tweet-b${i}`, `p${i}`, `/tmp/tweet-b${i}-a.jpg`));
   const result = await runTasteClassify(optionsFor(books, entries, {
     store: new FakeStore(),
+    abortConsecutiveFailures: 12,
+    abortFailureRate: 0,
+    abortOffTopicShare: 0,
+    expectedCostUsd: 0,
+    abortStallSeconds: 0,
     engine: async () => ({ ok: false, failure: 'limit', error: 'provider closed' }),
   }));
   assert.equal(result.failed, 12);
@@ -555,6 +563,11 @@ test('a success after eleven failures resets the circuit streak', async () => {
   let calls = 0;
   const result = await runTasteClassify(optionsFor(books, entries, {
     store: new FakeStore(),
+    abortConsecutiveFailures: 12,
+    abortFailureRate: 0,
+    abortOffTopicShare: 0,
+    expectedCostUsd: 0,
+    abortStallSeconds: 0,
     engine: async () => {
       calls += 1;
       return calls < 12 ? { ok: false, failure: 'limit', error: 'temporary' } : { ok: true, record: baseRecord() };
@@ -564,6 +577,215 @@ test('a success after eleven failures resets the circuit streak', async () => {
   assert.equal(result.tagged, 1);
   assert.equal(result.stopReason, 'complete');
   assert.equal(result.failureStreak, 0);
+});
+
+test('default consecutive-failure breaker trips at five and not at four', async () => {
+  const makeRun = async (count: number) => {
+    const books = Array.from({ length: count }, (_, i) => bookmark(`default-b${i}`, [photo(`default-p${i}`)]));
+    const entries = books.map((_, i) => manifest(`tweet-default-b${i}`, `default-p${i}`, `/tmp/default-${i}.jpg`));
+    return runTasteClassify(optionsFor(books, entries, {
+      store: new FakeStore(),
+      abortFailureRate: 0,
+      abortOffTopicShare: 0,
+      expectedCostUsd: 0,
+      abortStallSeconds: 0,
+      engine: async () => ({ ok: false, failure: 'limit', error: 'closed' }),
+    }));
+  };
+  const below = await makeRun(4);
+  assert.equal(below.failed, 4);
+  assert.equal(below.stopReason, 'complete');
+  const at = await makeRun(5);
+  assert.equal(at.failed, 5);
+  assert.equal(at.stopReason, 'circuit');
+  assert.equal(at.breakerStatus, 'aborted: 5 consecutive failures');
+  assert.equal(at.exitCode, 1);
+});
+
+test('failure-rate breaker trips above its threshold and not at it', async () => {
+  const makeRun = async (failures: number) => {
+    const books = Array.from({ length: 20 }, (_, i) => bookmark(`rate-b${i}-${failures}`, [photo(`rate-p${i}-${failures}`)]));
+    const entries = books.map((_, i) => manifest(`tweet-rate-b${i}-${failures}`, `rate-p${i}-${failures}`, `/tmp/rate-${i}-${failures}.jpg`));
+    let calls = 0;
+    return runTasteClassify(optionsFor(books, entries, {
+      store: new FakeStore(),
+      abortConsecutiveFailures: 0,
+      abortFailureRate: 0.25,
+      abortOffTopicShare: 0,
+      expectedCostUsd: 0,
+      abortStallSeconds: 0,
+      engine: async () => {
+        calls += 1;
+        return calls <= failures
+          ? { ok: false, failure: 'limit', error: 'closed' }
+          : { ok: true, record: baseRecord() };
+      },
+    }));
+  };
+  const at = await makeRun(5);
+  assert.equal(at.stopReason, 'complete');
+  assert.equal(at.windowFailureRate, 0.25);
+  const above = await makeRun(6);
+  assert.equal(above.stopReason, 'circuit');
+  assert.equal(above.breakerStatus, 'aborted: failure rate 30.0% exceeds 25.0%');
+  assert.equal(above.windowFailureRate, 0.3);
+});
+
+test('off-topic quality breaker uses succeeded records and trips above its threshold', async () => {
+  const makeRun = async (offTopic: number) => {
+    const books = Array.from({ length: 20 }, (_, i) => bookmark(`quality-b${i}-${offTopic}`, [photo(`quality-p${i}-${offTopic}`)]));
+    const entries = books.map((_, i) => manifest(`tweet-quality-b${i}-${offTopic}`, `quality-p${i}-${offTopic}`, `/tmp/quality-${i}-${offTopic}.jpg`));
+    let calls = 0;
+    return runTasteClassify(optionsFor(books, entries, {
+      store: new FakeStore(),
+      abortConsecutiveFailures: 0,
+      abortFailureRate: 0,
+      abortOffTopicShare: 0.5,
+      expectedCostUsd: 0,
+      abortStallSeconds: 0,
+      engine: async () => {
+        calls += 1;
+        return { ok: true, record: { ...baseRecord(), relevance: calls <= offTopic ? 'off_topic' : 'design_relevant' } };
+      },
+    }));
+  };
+  const at = await makeRun(10);
+  assert.equal(at.stopReason, 'complete');
+  assert.equal(at.windowOffTopicShare, 0.5);
+  const above = await makeRun(11);
+  assert.equal(above.stopReason, 'circuit');
+  assert.equal(above.breakerStatus, 'aborted: off-topic share 55.0% exceeds 50.0%');
+  assert.equal(above.windowOffTopicShare, 0.55);
+});
+
+test('cost pace breaker trips above three times expected cost and not at it', async () => {
+  const makeRun = async (costUsd: number) => {
+    const books = Array.from({ length: 20 }, (_, i) => bookmark(`cost-b${i}-${costUsd}`, [photo(`cost-p${i}-${costUsd}`)]));
+    const entries = books.map((_, i) => manifest(`tweet-cost-b${i}-${costUsd}`, `cost-p${i}-${costUsd}`, `/tmp/cost-${i}-${costUsd}.jpg`));
+    return runTasteClassify(optionsFor(books, entries, {
+      store: new FakeStore(),
+      abortConsecutiveFailures: 0,
+      abortFailureRate: 0,
+      abortOffTopicShare: 0,
+      expectedCostUsd: 0.005,
+      abortStallSeconds: 0,
+      engine: async () => ({ ok: true, record: baseRecord(), costUsd }),
+    }));
+  };
+  const at = await makeRun(0.015);
+  assert.equal(at.stopReason, 'complete');
+  assert.equal(at.windowCostPerSucceededStill, 0.015);
+  const above = await makeRun(0.016);
+  assert.equal(above.stopReason, 'circuit');
+  assert.equal(above.breakerStatus, 'aborted: cost per succeeded still $0.0160 exceeds $0.0150');
+  assert.equal(above.windowCostPerSucceededStill, 0.016);
+});
+
+test('--no-abort disables all breakers', async () => {
+  const books = Array.from({ length: 20 }, (_, i) => bookmark(`no-abort-b${i}`, [photo(`no-abort-p${i}`)]));
+  const entries = books.map((_, i) => manifest(`tweet-no-abort-b${i}`, `no-abort-p${i}`, `/tmp/no-abort-${i}.jpg`));
+  let calls = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    noAbort: true,
+    abortConsecutiveFailures: 1,
+    abortFailureRate: 0.01,
+    abortOffTopicShare: 0.01,
+    expectedCostUsd: 0.001,
+    abortStallSeconds: 1,
+    engine: async () => {
+      calls += 1;
+      return { ok: false, failure: 'limit', error: 'closed', costUsd: 0.1 };
+    },
+  }));
+  assert.equal(calls, 20);
+  assert.equal(result.failed, 20);
+  assert.equal(result.stopReason, 'complete');
+  assert.equal(result.exitCode, 0);
+});
+
+test('stall breaker uses the injected clock while in-flight calls finish', async () => {
+  const books = [bookmark('stall-b1', [photo('stall-p1')])];
+  const entries = [manifest('tweet-stall-b1', 'stall-p1', '/tmp/stall.jpg')];
+  let now = 0;
+  const result = await runTasteClassify(optionsFor(books, entries, {
+    store: new FakeStore(),
+    clock: () => now,
+    abortConsecutiveFailures: 0,
+    abortFailureRate: 0,
+    abortOffTopicShare: 0,
+    expectedCostUsd: 0,
+    abortStallSeconds: 1,
+    engine: async () => {
+      now = 2_000;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      return { ok: true, record: baseRecord() };
+    },
+  }));
+  assert.equal(result.stopReason, 'circuit');
+  assert.match(result.breakerStatus, /^aborted: stall for /);
+  assert.equal(result.tagged, 0);
+});
+
+test('single-writer lock rejects a second run and releases after completion', async () => {
+  const previous = process.env.FT_DATA_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-taste-lock-'));
+  process.env.FT_DATA_DIR = dir;
+  try {
+    const books = [bookmark('lock-b1', [photo('lock-p1')])];
+    const entries = [manifest('tweet-lock-b1', 'lock-p1', '/tmp/lock.jpg')];
+    const store = new FakeStore();
+    const options: TasteClassifyOptions = optionsFor(books, entries, {
+      store,
+      abortConsecutiveFailures: 0,
+      abortFailureRate: 0,
+      abortOffTopicShare: 0,
+      expectedCostUsd: 0,
+      abortStallSeconds: 0,
+      engine: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return { ok: true, record: baseRecord() };
+      },
+    });
+    const first = runTasteClassify(options);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const second = await runTasteClassify({ ...options, engine: () => ({ ok: true, record: baseRecord() }) });
+    assert.equal(second.skippedDueToLock, true);
+    assert.equal(second.lockPid, process.pid);
+    assert.match(String(second.lockStartedAt), /T/);
+    assert.equal((await first).tagged, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'taste-classify.lock')), false);
+  } finally {
+    if (previous === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = previous;
+  }
+});
+
+test('single-writer lock reclaims a dead pid', async () => {
+  const previous = process.env.FT_DATA_DIR;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-taste-stale-lock-'));
+  process.env.FT_DATA_DIR = dir;
+  fs.writeFileSync(path.join(dir, 'taste-classify.lock'), JSON.stringify({ pid: 999999, startedAt: '2020-01-01T00:00:00.000Z', host: 'dead-host' }));
+  try {
+    const result = await runTasteClassify(optionsFor(
+      [bookmark('stale-b1', [photo('stale-p1')])],
+      [manifest('tweet-stale-b1', 'stale-p1', '/tmp/stale.jpg')],
+      {
+        store: new FakeStore(),
+        abortConsecutiveFailures: 0,
+        abortFailureRate: 0,
+        abortOffTopicShare: 0,
+        expectedCostUsd: 0,
+        abortStallSeconds: 0,
+        engine: async () => ({ ok: true, record: baseRecord() }),
+      },
+    ));
+    assert.equal(result.tagged, 1);
+    assert.equal(fs.existsSync(path.join(dir, 'taste-classify.lock')), false);
+  } finally {
+    if (previous === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = previous;
+  }
 });
 
 test('invalid result writes no row and remains on the next worklist', async () => {

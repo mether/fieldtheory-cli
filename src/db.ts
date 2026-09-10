@@ -17,18 +17,33 @@ function getSql(): Promise<SqlJsStatic> {
   return sqlPromise!;
 }
 
+/**
+ * Keep readers and writers from immediately failing while another process is
+ * exporting/replacing the database.  Do not rewrite an upstream-selected
+ * journal mode: in particular, sql.js databases commonly use DELETE here.
+ */
+function configureConnection(db: Database): Database {
+  const mode = String(db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0] ?? '').toLowerCase();
+  db.run('PRAGMA busy_timeout = 5000');
+  // A database that has no persisted mode may report memory.  WAL is useful
+  // for that in-memory bootstrap case, while every persisted explicit mode is
+  // left untouched (DELETE, WAL, TRUNCATE, PERSIST, and OFF included).
+  if (mode === 'memory') db.run('PRAGMA journal_mode = WAL');
+  return db;
+}
+
 export async function openDb(filePath: string): Promise<Database> {
   const SQL = await getSql();
   if (fs.existsSync(filePath)) {
     const buf = fs.readFileSync(filePath);
-    return new SQL.Database(buf);
+    return configureConnection(new SQL.Database(buf));
   }
-  return new SQL.Database();
+  return configureConnection(new SQL.Database());
 }
 
 export async function createDb(): Promise<Database> {
   const SQL = await getSql();
-  return new SQL.Database();
+  return configureConnection(new SQL.Database());
 }
 
 export function saveDb(db: Database, filePath: string): void {

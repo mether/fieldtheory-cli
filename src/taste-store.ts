@@ -317,31 +317,60 @@ function rowValues(row: TasteRow): Array<string | number | null> {
   ];
 }
 
+function isSqliteBusy(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /SQLITE_BUSY|database is locked|database table is locked/i.test(message);
+}
+
+/**
+ * sqlite's busy_timeout handles the normal wait.  A second attempt is still
+ * useful when the other writer releases its lock at the timeout boundary (and
+ * keeps a transient SQLITE_BUSY from becoming a failed taste result).
+ */
+function withBusyRetry<T>(operation: () => T): T {
+  let retried = false;
+  while (true) {
+    try {
+      return operation();
+    } catch (error) {
+      if (retried || !isSqliteBusy(error)) throw error;
+      retried = true;
+    }
+  }
+}
+
+function writeRows(current: StoreState, rows: TasteRow[], rebuildAll: boolean): void {
+  withBusyRetry(() => {
+    const affected = new Set<string>();
+    current.db.run('BEGIN TRANSACTION');
+    try {
+      for (const row of rows) {
+        current.db.run(
+          `INSERT OR REPLACE INTO bookmark_media_taste
+           (asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
+            cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
+            lineage, engine, model, cost_usd, tagged_at, usage, cost_source)
+           VALUES (${Array(18).fill('?').join(',')})`,
+          rowValues(row),
+        );
+        if (row.bookmark_id) affected.add(row.bookmark_id);
+      }
+      if (rebuildAll) rebuildTasteDerived(current.db);
+      else rebuildTasteDerived(current.db, affected);
+      current.db.run('COMMIT');
+    } catch (error) {
+      try { current.db.run('ROLLBACK'); } catch { /* preserve the original error */ }
+      throw error;
+    }
+  });
+}
+
 /** Upsert taste rows and maintain derived bookmark text/FTS in the same transaction. */
 export async function upsertRows(rows: TasteRowInput[], options?: TasteStoreOptions): Promise<{ rowCount: number; saved: boolean }> {
   const current = await getState(options);
   if (rows.length === 0) return { rowCount: 0, saved: false };
   const normalized = rows.map((row) => normalizeRow(row, current.clock));
-  const affected = new Set<string>();
-  current.db.run('BEGIN TRANSACTION');
-  try {
-    for (const row of normalized) {
-      current.db.run(
-        `INSERT OR REPLACE INTO bookmark_media_taste
-         (asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
-          cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-          lineage, engine, model, cost_usd, tagged_at, usage, cost_source)
-         VALUES (${Array(18).fill('?').join(',')})`,
-        rowValues(row),
-      );
-      if (row.bookmark_id) affected.add(row.bookmark_id);
-    }
-    rebuildTasteDerived(current.db, affected);
-    current.db.run('COMMIT');
-  } catch (error) {
-    current.db.run('ROLLBACK');
-    throw error;
-  }
+  writeRows(current, normalized, false);
 
   current.pendingRows += normalized.length;
   const elapsed = current.clock() - current.lastSaveAt;
@@ -468,28 +497,9 @@ export async function importJsonl(filePath = tasteExportPath()): Promise<number>
     rows.push(normalizeRow(parsed as TasteRowInput, current.clock));
   }
 
-  current.db.run('BEGIN TRANSACTION');
-  try {
-    const affected = new Set<string>();
-    for (const row of rows) {
-      current.db.run(
-        `INSERT OR REPLACE INTO bookmark_media_taste
-         (asset_key, bookmark_id, tweet_id, source_url, local_path, media_kind,
-          cover_of, pending_mp4, record_json, vocabulary_sha256, prompt_sha256,
-          lineage, engine, model, cost_usd, tagged_at, usage, cost_source)
-         VALUES (${Array(18).fill('?').join(',')})`,
-        rowValues(row),
-      );
-      if (row.bookmark_id) affected.add(row.bookmark_id);
-    }
-    // Import is also the migration boundary for derived text. Rebuild every
-    // bookmark so rows already in the database pick up newly indexed fields.
-    rebuildTasteDerived(current.db);
-    current.db.run('COMMIT');
-  } catch (error) {
-    current.db.run('ROLLBACK');
-    throw error;
-  }
+  // Import is also the migration boundary for derived text. Rebuild every
+  // bookmark so rows already in the database pick up newly indexed fields.
+  writeRows(current, rows, true);
   // Import is an explicit durability boundary even when the input is empty.
   // Do not rely on pendingRows here: a prior call may have already flushed it.
   saveDb(current.db, current.dbPath);

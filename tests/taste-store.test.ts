@@ -86,6 +86,22 @@ test('three rows for one bookmark derive one text with unique values and all sum
   assert.ok(dir);
 });
 
+test('taste store connections set busy_timeout and preserve DELETE journal mode', async () => {
+  const saved = process.env.FT_DATA_DIR;
+  await isolated();
+  try {
+    const db = await openDb(twitterBookmarksIndexPath());
+    try {
+      assert.equal(db.exec('PRAGMA busy_timeout')[0]?.values[0]?.[0], 5000);
+      assert.equal(String(db.exec('PRAGMA journal_mode')[0]?.values[0]?.[0]).toLowerCase(), 'delete');
+    } finally {
+      db.close();
+    }
+  } finally {
+    await finish(saved);
+  }
+});
+
 test('force buildIndex keeps taste rows and regenerates derived text', async () => {
   const saved = process.env.FT_DATA_DIR;
   await isolated();
