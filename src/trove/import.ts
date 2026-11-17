@@ -15,6 +15,16 @@ type Via = 'link' | 'quoted-link';
 
 export const SHELF = 'design-systems';
 export const REVIEW_SHELF = 'design-systems:review';
+export const SPECS_SHELF = 'design-specs';
+
+// DESIGN.md catalogs: agents can use them, but there is no component to compare across them (Mack, 2026-11-17).
+const SPEC_SITES = new Set(['getdesign.md', 'design.how']);
+const isSpec = (key: string, url: string) => SPEC_SITES.has(key) || /design\.md/i.test(url);
+
+function shelfFor(key: string, url: string, evidence: string): string {
+  if (isSpec(key, url)) return SPECS_SHELF;
+  return evidence === 'text-context' ? REVIEW_SHELF : SHELF;
+}
 
 function resourceFor(url: string, designSystem: boolean): { key: string; kind: string; name: string } {
   const repo = ghRepo(url);
@@ -79,7 +89,7 @@ class Importer {
       this.link.run(itemId, resourceId, url, via);
       if (ds) {
         // Tweet text alone was wrong in 2 of 3 misses in the 2026-11-17 hand check, so it needs Mack's review first.
-        this.shelve.run(resourceId, ds.evidence === 'text-context' ? REVIEW_SHELF : SHELF, ds.kind, ds.evidence);
+        this.shelve.run(resourceId, shelfFor(resource.key, url, ds.evidence), ds.kind, ds.evidence);
         this.designSystemKeys.add(resource.key);
       }
     }

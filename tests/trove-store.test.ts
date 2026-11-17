@@ -116,3 +116,10 @@ test('import: a match from tweet text alone goes to the review shelf, not the de
   const row = db.prepare('SELECT shelf, evidence FROM resource_shelves').get() as { shelf: string; evidence: string };
   assert.deepEqual({ ...row }, { shelf: 'design-systems:review', evidence: 'text-context' });
 });
+
+test('import: a DESIGN.md catalog goes to the design-specs shelf', async () => {
+  const db = tempDb();
+  await importSaves(db, from([save({ sourceId: '4', text: 'DESIGN.md for every design system', links: ['https://getdesign.md/'] })]));
+  const row = db.prepare('SELECT shelf FROM resource_shelves').get() as { shelf: string };
+  assert.equal(row.shelf, 'design-specs');
+});
