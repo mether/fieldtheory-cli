@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import {
   loadTasteContract,
   prompt,
   schemaFor,
   validateRecord,
+  stableStringify,
   type JsonObject,
 } from '../src/taste-contract.js';
 import { savePreferences, tasteContractPath } from '../src/preferences.js';
@@ -273,6 +275,50 @@ test('valid still and video records pass validation without mutating input', () 
   assert.equal(videoResult.media_kind, 'video');
   assert.deepEqual(still.media_kind, undefined);
   assert.equal(video.motion_pacing, 'snappy');
+});
+
+test('technique readings must explain evidence rather than repeat any technique label', () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), 'ft-taste-techniques-'));
+  try {
+    const changed = JSON.parse(fs.readFileSync(v2FixturePath, 'utf8')) as JsonObject;
+    const vocabulary = changed.vocabulary as JsonObject;
+    const names = ['juxtaposition', 'signal_colour', 'system_as_diagram', 'real_content'];
+    vocabulary.technique_groups = { test: names };
+    for (const schema of Object.values(changed.record_schemas as JsonObject)) {
+      const properties = (schema as JsonObject).properties as JsonObject;
+      properties.techniques = {
+        type: 'array', minItems: 1, maxItems: 2,
+        items: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            technique: { type: 'string', enum: names },
+            reading: { type: 'string', minLength: 1, maxLength: 140 },
+          },
+          required: ['technique', 'reading'],
+        },
+      };
+    }
+    (changed.hashes as JsonObject).vocabulary_sha256 = createHash('sha256')
+      .update(stableStringify({ vocabulary, record_schemas: changed.record_schemas }))
+      .digest('hex');
+    const candidate = path.join(tempDir, 'contract.json');
+    writeFileSync(candidate, JSON.stringify(changed));
+    const loaded = loadTasteContract(candidate);
+    for (const reading of ['juxtaposition', 'Juxtaposition.', '**signal colour**',
+      '  SYSTEM-AS-DIAGRAM!  ', '`real_content`']) {
+      assert.throws(() => loaded.validateRecord(v2StillRecord({
+        techniques: [{ technique: 'juxtaposition', reading }],
+      }), 'still'), /visible evidence and its effect/);
+    }
+    const techniques = [{ technique: 'juxtaposition', reading:
+      'Juxtaposition of the two states makes their differences easy to compare.' }];
+    const input = v2StillRecord({ techniques });
+    const before = structuredClone(input);
+    assert.deepEqual(loaded.validateRecord(input, 'still').techniques, techniques);
+    assert.deepEqual(input, before);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
 
 test('taste contract preference defaults to unset and FT_TASTE_CONTRACT overrides it', () => {

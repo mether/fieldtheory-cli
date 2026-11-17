@@ -963,6 +963,9 @@ export function repairPrompt(error: unknown): string {
     case 'summary_duplicate':
       rule = `summary must add an evocative register or metaphor rather than duplicate notes. Either rewrite summary with synthesis, or change notes so the two fields are distinct.`;
       break;
+    case 'technique_reading_label':
+      rule = `${path} repeats a technique label. Rewrite it as a short sentence naming visible evidence in this image and its effect on the viewer. Do not substitute another label.`;
+      break;
     default:
       rule = `${path} violates a hard contract rule. Either provide a value that satisfies the rule, or choose another allowed value.`;
       break;

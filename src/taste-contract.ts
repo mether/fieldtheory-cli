@@ -48,6 +48,7 @@ export type TasteValidationErrorCode =
   | 'subtype_invalid'
   | 'subtype_unsupported'
   | 'summary_duplicate'
+  | 'technique_reading_label'
   | 'other_label_required'
   | 'other_without_selection';
 
@@ -375,6 +376,22 @@ function validateContractRecord(
   }
 
   const vocabulary = contract.vocabulary;
+  const techniqueGroups = isObject(vocabulary.technique_groups) ? vocabulary.technique_groups : {};
+  const techniqueLabels = new Set(Object.values(techniqueGroups).flatMap((group) => (
+    Array.isArray(group) ? group.filter((name): name is string => typeof name === 'string') : []
+  )).map((name) => name.toLowerCase().replace(/[^a-z0-9]/g, '')));
+  if (Array.isArray(output.techniques)) {
+    output.techniques.forEach((item, index) => {
+      if (isObject(item) && typeof item.reading === 'string'
+        && techniqueLabels.has(item.reading.toLowerCase().replace(/[^a-z0-9]/g, ''))) {
+        throw validationError(
+          'technique_reading_label',
+          `$.techniques[${index}].reading must explain visible evidence and its effect, not repeat a technique label`,
+          { path: `$.techniques[${index}].reading`, field: 'techniques', value: item.reading },
+        );
+      }
+    });
+  }
   const subtypeDimensions = isObject(vocabulary.subtype_dimensions)
     ? vocabulary.subtype_dimensions
     : {};

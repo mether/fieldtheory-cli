@@ -448,6 +448,12 @@ test('repair prompt explains hard validation rules by error code', () => {
   ));
   assert.match(enumFailure, /\$\.elements\[1\] is outside the controlled vocabulary/);
   assert.match(enumFailure, /allowed values: chart, table/);
+
+  const techniqueReading = repairPrompt(new TasteValidationError(
+    'technique_reading_label', 'ignored message', { path: '$.techniques[0].reading' },
+  ));
+  assert.match(techniqueReading, /\$\.techniques\[0\]\.reading repeats a technique label/);
+  assert.match(techniqueReading, /visible evidence in this image and its effect on the viewer/);
 });
 
 test('spawn startup failures retry once and record retry_reason', async () => {
