@@ -123,3 +123,8 @@ test('import: a DESIGN.md catalog goes to the design-specs shelf', async () => {
   const row = db.prepare('SELECT shelf FROM resource_shelves').get() as { shelf: string };
   assert.equal(row.shelf, 'design-specs');
 });
+
+test('design-system rules: "registry" in an article path is not a component registry', () => {
+  assert.deepEqual(designSystemHits(['https://github.blog/changelog/2021-03-15-dependabot-private-registry-support-public-beta/'], ''), []);
+  assert.equal(designSystemHits(['https://registry.example.dev/'], '')[0]?.evidence, 'url:registry');
+});

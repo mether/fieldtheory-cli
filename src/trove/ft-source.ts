@@ -4,7 +4,7 @@ import fs from 'node:fs';
 // (Pond, Apple Notes), only a sibling of this file changes.
 
 export interface SourceSave {
-  source: 'x';
+  source: 'x' | 'apple-notes';
   sourceId: string;
   url?: string;
   author?: string;
@@ -42,13 +42,17 @@ export function toSave(raw: unknown): SourceSave {
   };
 }
 
-// Splits on \n only: readline also breaks on U+2028/U+2029, which appear inside tweet text.
-export async function* readFtSaves(jsonlPath: string): AsyncGenerator<SourceSave> {
+// Splits on \n only: readline also breaks on U+2028/U+2029, which appear inside tweet and note text.
+export async function* jsonLines(input: AsyncIterable<string | Buffer>): AsyncGenerator<unknown> {
   let rest = '';
-  for await (const chunk of fs.createReadStream(jsonlPath, 'utf8')) {
-    const lines = (rest + chunk).split('\n');
+  for await (const chunk of input) {
+    const lines = (rest + chunk.toString()).split('\n');
     rest = lines.pop() ?? '';
-    for (const line of lines) if (line.trim()) yield toSave(JSON.parse(line));
+    for (const line of lines) if (line.trim()) yield JSON.parse(line);
   }
-  if (rest.trim()) yield toSave(JSON.parse(rest));
+  if (rest.trim()) yield JSON.parse(rest);
+}
+
+export async function* readFtSaves(jsonlPath: string): AsyncGenerator<SourceSave> {
+  for await (const raw of jsonLines(fs.createReadStream(jsonlPath, 'utf8'))) yield toSave(raw);
 }

@@ -1,0 +1,4 @@
+[{"id":"a","title":"Design refs","text":"beui.dev is great\ntoken: ghp_abcdefghijklmnopqrstuvwxyz0123456789","links":["https://beui.dev"],"folder":"Notes","created":"2026-10-01T09:00:00","modified":"2026-11-01T09:00:00"},
+ {"id":"b","title":"copy","text":"pasted again ghp_abcdefghijklmnopqrstuvwxyz0123456789","links":[],"folder":"Notes"},
+ {"id":"c","title":"bank","text":"secret stuff","links":[],"folder":"Notes","locked":true},
+ {"id":"d","title":"old","text":"gone","links":[],"folder":"Recently Deleted"}]
