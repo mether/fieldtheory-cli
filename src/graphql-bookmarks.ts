@@ -237,6 +237,25 @@ interface PageResult {
   nextCursor?: string;
 }
 
+interface UrlEntity {
+  url?: unknown;
+  display_url?: unknown;
+  expanded_url?: unknown;
+}
+
+function expandShortLinks(text: string, urlEntities: UrlEntity[]): string {
+  return urlEntities.reduce((out, entity) =>
+    typeof entity?.url === 'string' && typeof entity?.display_url === 'string'
+      ? out.split(entity.url).join(entity.display_url)
+      : out, text);
+}
+
+function outboundLinks(urlEntities: UrlEntity[]): string[] {
+  return urlEntities
+    .map((entity) => entity?.expanded_url)
+    .filter((url): url is string => typeof url === 'string' && url.length > 0 && !url.includes('t.co'));
+}
+
 export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRecord | null {
   const tweet = tweetResult.tweet ?? tweetResult;
   const legacy = tweet?.legacy;
@@ -306,9 +325,12 @@ export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRec
       const qtHandle = qtUser?.core?.screen_name ?? qtUser?.legacy?.screen_name;
       const qtMediaEntities = qtLegacy?.extended_entities?.media ?? qtLegacy?.entities?.media ?? [];
       const qtNoteText = qtTweet?.note_tweet?.note_tweet_results?.result?.text;
+      const qtUrlEntities: UrlEntity[] = qtLegacy?.entities?.urls ?? [];
+      const qtLinks = outboundLinks(qtUrlEntities);
       quotedTweet = {
         id: qtId,
-        text: qtNoteText ?? qtLegacy.full_text ?? qtLegacy.text ?? '',
+        text: expandShortLinks(qtNoteText ?? qtLegacy.full_text ?? qtLegacy.text ?? '', qtUrlEntities),
+        ...(qtLinks.length > 0 ? { links: qtLinks } : {}),
         authorHandle: qtHandle,
         authorName: qtUser?.core?.name ?? qtUser?.legacy?.name,
         authorProfileImageUrl:
@@ -335,12 +357,7 @@ export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRec
 
   // X Articles / long-form note tweets store full text separately
   const noteTweetText = tweet?.note_tweet?.note_tweet_results?.result?.text;
-  let text = noteTweetText ?? legacy.full_text ?? legacy.text ?? '';
-  for (const entity of urlEntities) {
-    if (typeof entity?.url === 'string' && typeof entity?.display_url === 'string') {
-      text = text.split(entity.url).join(entity.display_url);
-    }
-  }
+  const text = expandShortLinks(noteTweetText ?? legacy.full_text ?? legacy.text ?? '', urlEntities);
 
   return {
     id: tweetId,
@@ -353,6 +370,7 @@ export function convertTweetToRecord(tweetResult: any, now: string): BookmarkRec
     author,
     postedAt: legacy.created_at ?? null,
     bookmarkedAt: null,
+    firstSeenAt: now,
     syncedAt: now,
     conversationId: legacy.conversation_id_str,
     inReplyToStatusId: legacy.in_reply_to_status_id_str,
@@ -493,6 +511,10 @@ export function mergeBookmarkRecord(existing: BookmarkRecord | undefined, incomi
   const merged = scoreRecord(incoming) >= scoreRecord(existing)
     ? { ...existing, ...incoming }
     : { ...incoming, ...existing };
+
+  // firstSeenAt is never back-filled: syncedAt was overwritten by past re-crawls, so it is not a save date.
+  if (existing.firstSeenAt) merged.firstSeenAt = existing.firstSeenAt;
+  else delete merged.firstSeenAt;
 
   if (existing.quotedStatusId && !incoming.quotedStatusId) {
     merged.quotedStatusId = existing.quotedStatusId;
@@ -716,92 +738,6 @@ export async function syncBookmarksGraphQL(
   }
 
   if (stopReason === 'unknown') stopReason = page >= maxPages ? 'max pages reached' : 'unknown';
-
-  // ── Auto-continue: detect users stuck at the old 10k cap ──────────
-  // If we finished an incremental sync, the user has ≥9,500 bookmarks,
-  // and there's a cursor to keep going, automatically page through to
-  // find bookmarks the old 20-per-page × 500-page cap missed.
-  const OLD_CAP_THRESHOLD = 9_500;
-  const terminalStops = new Set(['end of bookmarks']);
-  const shouldAutoContinue =
-    incremental &&
-    !options.resumeCursor &&
-    existing.length >= OLD_CAP_THRESHOLD &&
-    !terminalStops.has(stopReason) &&
-    stopReason !== 'rate limited' &&
-    cursor != null;
-
-  if (shouldAutoContinue) {
-    // Use the first page's actual item count to estimate how many pages
-    // we need to scan through before reaching bookmarks beyond the old cap.
-    const firstPageSize = allSeenIds.length > 0 ? Math.min(allSeenIds.length, pageSize) : pageSize;
-    const estimatedScanPages = Math.ceil(existing.length / firstPageSize);
-    const scanStartPage = page;
-
-    let continueAdded = 0;
-
-    options.onProgress?.({
-      page,
-      totalFetched: allSeenIds.length,
-      newAdded: totalAdded,
-      running: true,
-      done: false,
-      stopReason: `scanning past ${existing.length.toLocaleString()} existing bookmarks (~${estimatedScanPages} pages)...`,
-    });
-
-    // Continue paginating with no stale-page or caught-up limits
-    while (page < maxPages) {
-      if (options.signal?.aborted) {
-        stopReason = 'interrupted';
-        break;
-      }
-      if (Date.now() - started > maxMinutes * 60_000) {
-        stopReason = 'max runtime reached';
-        break;
-      }
-
-      const result = await fetchNextPage();
-      if (!result) break;
-      page += 1;
-
-      if (result.records.length === 0 && !result.nextCursor) {
-        stopReason = 'end of bookmarks';
-        break;
-      }
-
-      const { merged, added } = mergeRecords(existing, result.records);
-      existing = merged;
-      totalAdded += added;
-      continueAdded += added;
-      result.records.forEach((r) => allSeenIds.push(r.id));
-      cursor = result.nextCursor;
-
-      const scanProgress = page - scanStartPage;
-      options.onProgress?.({
-        page,
-        totalFetched: allSeenIds.length,
-        newAdded: totalAdded,
-        running: true,
-        done: false,
-        stopReason: continueAdded > 0
-          ? undefined // found new bookmarks — normal progress display
-          : `scanning past existing bookmarks (${scanProgress}/~${estimatedScanPages})...`,
-      });
-
-      if (!cursor) {
-        stopReason = 'end of bookmarks';
-        break;
-      }
-
-      if (page % checkpointEvery === 0) await writeJsonLines(cachePath, existing);
-
-      if (page < maxPages) await new Promise((r) => setTimeout(r, delayMs));
-    }
-
-    if (stopReason !== 'end of bookmarks' && page >= maxPages) {
-      stopReason = 'max pages reached';
-    }
-  }
 
   const syncedAt = new Date().toISOString();
   const bookmarkedAtMissing = existing.filter((record) => !record.bookmarkedAt).length;
@@ -1462,8 +1398,10 @@ export function parseTweetResultByRestId(json: any, tweetId: string): QuotedTwee
   if (!legacy) return null;
 
   const noteText = tweet?.note_tweet?.note_tweet_results?.result?.text;
-  const text = noteText ?? legacy.full_text ?? legacy.text ?? '';
+  const urlEntities: UrlEntity[] = legacy?.entities?.urls ?? [];
+  const text = expandShortLinks(noteText ?? legacy.full_text ?? legacy.text ?? '', urlEntities);
   if (!text) return null;
+  const links = outboundLinks(urlEntities);
 
   const userResult = tweet?.core?.user_results?.result;
   const handle = userResult?.core?.screen_name ?? userResult?.legacy?.screen_name;
@@ -1473,6 +1411,7 @@ export function parseTweetResultByRestId(json: any, tweetId: string): QuotedTwee
   return {
     id: resolvedId,
     text,
+    ...(links.length > 0 ? { links } : {}),
     authorHandle: handle,
     authorName: userResult?.core?.name ?? userResult?.legacy?.name,
     authorProfileImageUrl:

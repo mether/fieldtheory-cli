@@ -49,6 +49,7 @@ export interface QuotedTweetSnapshot {
   postedAt?: string | null;
   media?: string[];
   mediaObjects?: BookmarkMediaObject[];
+  links?: string[];
   url: string;
 }
 
@@ -65,6 +66,8 @@ export interface BookmarkRecord {
   bookmarkedAt?: string | null;
   /** X's opaque bookmark ordering key. Useful for chronology, not timestamps. */
   sortIndex?: string | null;
+  /** When this store first saw the bookmark. Absent for records stored before 2026-11-17. */
+  firstSeenAt?: string;
   syncedAt: string;
   conversationId?: string;
   inReplyToStatusId?: string;

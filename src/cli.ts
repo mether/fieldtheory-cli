@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { acquireWriterLock, describeHolder, writerLockWaitMs } from './writer-lock.js';
 import { Command, InvalidArgumentError, Option } from 'commander';
 import { syncTwitterBookmarks } from './bookmarks.js';
 import { getBookmarkStatusView, formatBookmarkStatus } from './bookmarks-service.js';
@@ -1000,6 +1001,13 @@ export function buildCli() {
       if (firstRun) showSyncWelcome();
       ensureDataDir();
 
+      const writer = await acquireWriterLock({ dir: dataDir(), command: 'sync', waitMs: writerLockWaitMs(120) });
+      if (!writer.acquired) {
+        process.stderr.write(`Sync: skipped — another ft writer is active (${describeHolder(writer.holder)})\n`);
+        return;
+      }
+      if (writer.reclaimed) process.stderr.write(`  Sync: reclaimed stale writer lock (${describeHolder(writer.reclaimed)})\n`);
+
       try {
         const engineOverride = options.engine ? String(options.engine) : undefined;
         if (options.classify && engineOverride) {
@@ -1384,6 +1392,8 @@ export function buildCli() {
           console.error(`\n  Error: ${msg}\n`);
         }
         process.exitCode = 1;
+      } finally {
+        writer.lock.release();
       }
     });
 

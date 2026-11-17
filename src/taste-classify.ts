@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { bookmarkMediaManifestPath, bookmarkFramesDir, dataDir, twitterBookmarksCachePath, twitterBookmarksIndexPath } from './paths.js';
 import { readJson, readJsonLines } from './fs.js';
 import { openDb } from './db.js';
+import { acquireWriterLock, writerLockWaitMs } from './writer-lock.js';
 import { ensureTasteSchema } from './bookmarks-db.js';
 import {
   configureTasteStore,
@@ -1256,7 +1257,17 @@ export async function runTasteClassify(options: TasteClassifyOptions = {}): Prom
   }
   if (!acquired.lock) return runTasteClassifyUnlocked(options);
   try {
-    return await runTasteClassifyUnlocked(options);
+    const directory = lockDirectory(options);
+    // A dry run only counts the worklist, so it must not queue behind a writer.
+    if (!directory || options.dryRun) return await runTasteClassifyUnlocked(options);
+    // Outwaits the CoS daily sync (killed at 900 s) instead of skipping, which the tick reports as a failure.
+    const writer = await acquireWriterLock({ dir: directory, command: 'classify-taste', waitMs: writerLockWaitMs(960) });
+    if (!writer.acquired) return skippedSummary(options, writer.holder);
+    try {
+      return await runTasteClassifyUnlocked(options);
+    } finally {
+      writer.lock.release();
+    }
   } finally {
     acquired.lock.release();
   }

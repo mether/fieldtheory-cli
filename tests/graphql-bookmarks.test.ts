@@ -1748,3 +1748,127 @@ test('applyFolderMirror: collapses duplicate folder id occurrences on re-tag', (
   assert.deepEqual(merged[0].folderIds, ['f-coding']);
   assert.deepEqual(merged[0].folderNames, ['Coding']);
 });
+
+// ── Sync defects (Trove audit, 2026-11-17) ────────────────────────────────
+
+test('syncBookmarksGraphQL: incremental sync stops once caught up, even with ≥9,500 stored bookmarks', async () => {
+  const caughtUpPage = makeGraphQLResponse([makeTweetResult()], 'cursor-2');
+  const existing = [
+    makeRecord({ id: '1234567890', tweetId: '1234567890', postedAt: 'Tue Mar 10 12:00:00 +0000 2026' }),
+    ...Array.from({ length: 9_600 }, (_, i) => makeRecord({ id: String(1_000 + i), tweetId: String(1_000 + i) })),
+  ];
+
+  await withIsolatedGapFillDataDir(async () => {
+    const originalFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify(caughtUpPage), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const result = await syncBookmarksGraphQL({
+        csrfToken: 'ct0',
+        cookieHeader: 'ct0=ct0; auth_token=auth',
+        delayMs: 0,
+        maxPages: 5,
+      });
+      assert.equal(fetchCalls, 1, 'a caught-up incremental sync must not re-crawl the whole timeline');
+      assert.equal(result.stopReason, 'caught up to newest stored bookmark');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, existing);
+});
+
+test('convertTweetToRecord: stamps firstSeenAt on a new record', () => {
+  const result = convertTweetToRecord(makeTweetResult(), NOW);
+  assert.equal(result?.firstSeenAt, NOW);
+});
+
+test('mergeBookmarkRecord: keeps the first-seen date when a bookmark is seen again', () => {
+  const existing = makeRecord({ firstSeenAt: '2026-01-01T00:00:00.000Z', syncedAt: '2026-01-01T00:00:00.000Z' });
+  const incoming = makeRecord({ firstSeenAt: '2026-11-17T00:00:00.000Z', syncedAt: '2026-11-17T00:00:00.000Z' });
+  const merged = mergeBookmarkRecord(existing, incoming);
+  assert.equal(merged.firstSeenAt, '2026-01-01T00:00:00.000Z');
+  assert.equal(merged.syncedAt, '2026-11-17T00:00:00.000Z', 'syncedAt is last-seen and may move');
+});
+
+test('mergeBookmarkRecord: does not invent a first-seen date for a record stored before the field existed', () => {
+  const existing = makeRecord({ syncedAt: '2026-01-01T00:00:00.000Z' });
+  const incoming = makeRecord({ firstSeenAt: '2026-11-17T00:00:00.000Z', syncedAt: '2026-11-17T00:00:00.000Z' });
+  const merged = mergeBookmarkRecord(existing, incoming);
+  assert.equal(merged.firstSeenAt, undefined);
+});
+
+test('convertTweetToRecord: expands t.co links in quoted tweet text and keeps their targets', () => {
+  const tweet = makeTweetResult({
+    tweet: {
+      quoted_status_result: {
+        result: {
+          rest_id: '555',
+          legacy: {
+            id_str: '555',
+            full_text: 'Our new registry is live https://t.co/qqq',
+            created_at: 'Tue Mar 10 12:00:00 +0000 2026',
+            entities: {
+              urls: [{ url: 'https://t.co/qqq', expanded_url: 'https://beui.dev/registry', display_url: 'beui.dev/registry' }],
+            },
+          },
+          core: { user_results: { result: { core: { screen_name: 'quoted', name: 'Quoted' } } } },
+        },
+      },
+    },
+  });
+  const result = convertTweetToRecord(tweet, NOW);
+  assert.ok(result?.quotedTweet);
+  assert.doesNotMatch(result.quotedTweet.text, /t\.co/);
+  assert.match(result.quotedTweet.text, /beui\.dev\/registry/);
+  assert.deepEqual(result.quotedTweet.links, ['https://beui.dev/registry']);
+});
+
+test('parseTweetResultByRestId: expands t.co links in a gap-filled quoted tweet', () => {
+  const snapshot = parseTweetResultByRestId({
+    data: { tweetResult: { result: {
+      rest_id: '777',
+      legacy: {
+        id_str: '777',
+        full_text: 'Tokens audit https://t.co/zzz',
+        entities: { urls: [{ url: 'https://t.co/zzz', expanded_url: 'https://tokens.example/audit', display_url: 'tokens.example/audit' }] },
+      },
+      core: { user_results: { result: { core: { screen_name: 'q' } } } },
+    } } },
+  }, '777');
+  assert.equal(snapshot?.text, 'Tokens audit tokens.example/audit');
+  assert.deepEqual(snapshot?.links, ['https://tokens.example/audit']);
+});
+
+test('syncBookmarksGraphQL: firstSeenAt written to bookmarks.jsonl survives a second sync', async () => {
+  const page = makeGraphQLResponse([makeTweetResult()]);
+  await withIsolatedGapFillDataDir(async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify(page), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch;
+    const readFirstSeen = async () => {
+      const jsonl = await readFile(path.join(process.env.FT_DATA_DIR!, 'bookmarks.jsonl'), 'utf8');
+      const rows = jsonl.trim().split('\n').map((line) => JSON.parse(line) as BookmarkRecord);
+      return rows.find((row) => row.id === '1234567890')?.firstSeenAt;
+    };
+    try {
+      const options = { csrfToken: 'ct0', cookieHeader: 'ct0=ct0; auth_token=auth', delayMs: 0, maxPages: 1 };
+      await syncBookmarksGraphQL(options);
+      const first = await readFirstSeen();
+      assert.ok(first, 'a new bookmark gets firstSeenAt on disk');
+      await new Promise((r) => setTimeout(r, 5));
+      await syncBookmarksGraphQL({ ...options, incremental: false });
+      assert.equal(await readFirstSeen(), first);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  }, [makeRecord({ id: '1', tweetId: '1' })]);
+});

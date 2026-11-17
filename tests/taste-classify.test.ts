@@ -899,3 +899,60 @@ test('explicit assets report a skip-list match as skipped', () => {
   assert.deepEqual(result.requestedUnresolved, [{ assetKey: 'tweet-b1-a', reason: 'skipped' }]);
   assert.equal(result.requestedCounts.skipped, 1);
 });
+
+test('classify-taste skips while another ft writer (sync) holds the writer lock', async () => {
+  const previous = process.env.FT_DATA_DIR;
+  const previousWait = process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-taste-writer-lock-'));
+  process.env.FT_DATA_DIR = dir;
+  process.env.FT_WRITER_LOCK_WAIT_SECONDS = '0';
+  fs.writeFileSync(path.join(dir, 'writer.lock'), JSON.stringify({ pid: process.ppid, command: 'sync', startedAt: '2026-11-17T07:00:00.000Z', host: 'test' }));
+  let engineCalls = 0;
+  try {
+    const result = await runTasteClassify(optionsFor(
+      [bookmark('wl-b1', [photo('wl-p1')])],
+      [manifest('tweet-wl-b1', 'wl-p1', '/tmp/wl.jpg')],
+      {
+        store: new FakeStore(),
+        abortConsecutiveFailures: 0,
+        abortFailureRate: 0,
+        abortOffTopicShare: 0,
+        expectedCostUsd: 0,
+        abortStallSeconds: 0,
+        engine: async () => { engineCalls += 1; return { ok: true, record: baseRecord() }; },
+      },
+    ));
+    assert.equal(result.skippedDueToLock, true);
+    assert.equal(result.lockPid, process.ppid);
+    assert.equal(engineCalls, 0);
+    assert.equal(fs.existsSync(path.join(dir, 'taste-classify.lock')), false, 'the taste lock is released on skip');
+  } finally {
+    if (previous === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = previous;
+    if (previousWait === undefined) delete process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+    else process.env.FT_WRITER_LOCK_WAIT_SECONDS = previousWait;
+  }
+});
+
+test('classify-taste --dry-run is not blocked by another ft writer', async () => {
+  const previous = process.env.FT_DATA_DIR;
+  const previousWait = process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-taste-dryrun-lock-'));
+  process.env.FT_DATA_DIR = dir;
+  process.env.FT_WRITER_LOCK_WAIT_SECONDS = '0';
+  fs.writeFileSync(path.join(dir, 'writer.lock'), JSON.stringify({ pid: process.ppid, command: 'sync', startedAt: '2026-11-17T07:00:00.000Z', host: 'test' }));
+  try {
+    const result = await runTasteClassify(optionsFor(
+      [bookmark('dr-b1', [photo('dr-p1')])],
+      [manifest('tweet-dr-b1', 'dr-p1', '/tmp/dr.jpg')],
+      { store: new FakeStore(), dryRun: true, engine: async () => ({ ok: true, record: baseRecord() }) },
+    ));
+    assert.notEqual(result.skippedDueToLock, true);
+    assert.equal(result.worklistCounts.stills, 1);
+  } finally {
+    if (previous === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = previous;
+    if (previousWait === undefined) delete process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+    else process.env.FT_WRITER_LOCK_WAIT_SECONDS = previousWait;
+  }
+});
