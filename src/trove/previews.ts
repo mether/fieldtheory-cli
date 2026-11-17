@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { SHELF } from './import.js';
+import { IS_LIVE } from './liveness.js';
 
 export type PreviewMethod = 'screenshot' | 'github-card';
 export type PreviewStatus = 'ok' | 'dead' | 'blocked' | 'blank';
@@ -50,11 +51,11 @@ export function previewTarget(resourceId: number, key: string, homepage?: string
   return { resourceId, key, method: 'github-card', url: `https://opengraph.githubassets.com/1/${repo}`, file };
 }
 
-/** Design-system shelf resources, never the whole store: notes link to localhost, consoles and intranets. */
+/** Live design-system shelf resources, never the whole store: notes link to localhost, consoles and intranets. */
 export function shelfResources(db: DatabaseSync): Array<{ id: number; key: string }> {
   return db.prepare(`
     SELECT r.id, r.key FROM resources r JOIN resource_shelves s ON s.resource_id = r.id
-    WHERE s.shelf = ? ORDER BY r.key`).all(SHELF) as Array<{ id: number; key: string }>;
+    WHERE s.shelf = ? AND ${IS_LIVE} ORDER BY r.key`).all(SHELF) as Array<{ id: number; key: string }>;
 }
 
 /** Merges the outcome into facts_json, so registry facts and previews never overwrite each other. */

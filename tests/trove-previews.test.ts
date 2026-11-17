@@ -45,3 +45,15 @@ test('page status: a bot wall is blocked, a missing or paused page is dead, a re
   assert.equal(pageStatus('', 'This deployment is temporarily paused'), 'dead');
   assert.equal(pageStatus('beui — Animated components', 'Animated components for React'), 'ok');
 });
+
+test('liveness: a gone resource leaves the shelf, survives a re-import, and a later alive verdict brings it back', async () => {
+  const { markLiveness } = await import('../src/trove/liveness.js');
+  const db = openTroveDb(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trove-live-')), 'trove.db'));
+  const saves = [save({ sourceId: '1', links: ['https://beui.dev/'] }), save({ sourceId: '2', links: ['https://getappsui.com/'] })];
+  await importSaves(db, from(saves));
+  assert.equal(markLiveness(db, 'getappsui.com', 'gone', 'no DNS'), true);
+  await importSaves(db, from(saves));
+  assert.deepEqual(shelfResources(db).map((r) => r.key), ['beui.dev']);
+  markLiveness(db, 'getappsui.com', 'alive', 'back online', 'mack');
+  assert.deepEqual(shelfResources(db).map((r) => r.key), ['beui.dev', 'getappsui.com']);
+});
