@@ -1,0 +1,111 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+// Trove's own store. Kept apart from bookmarks.db (sql.js, whole-file writes) so that
+// ratings never share a file with a writer that can drop rows.
+
+export function troveDbPath(): string {
+  return process.env.TROVE_DB ?? path.join(os.homedir(), '.fieldtheory', 'trove', 'trove.db');
+}
+
+const MIGRATIONS: string[] = [
+  `
+  CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    source TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    url TEXT,
+    author TEXT,
+    text TEXT NOT NULL DEFAULT '',
+    quoted_text TEXT NOT NULL DEFAULT '',
+    posted_at TEXT,
+    first_seen_at TEXT,
+    media_count INTEGER NOT NULL DEFAULT 0,
+    imported_at TEXT NOT NULL,
+    UNIQUE (source, source_id)
+  );
+
+  CREATE TABLE resources (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL,
+    url TEXT NOT NULL,
+    name TEXT NOT NULL,
+    facts_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE item_resources (
+    item_id INTEGER NOT NULL REFERENCES items(id),
+    resource_id INTEGER NOT NULL REFERENCES resources(id),
+    url TEXT NOT NULL,
+    via TEXT NOT NULL,
+    PRIMARY KEY (item_id, resource_id)
+  );
+  CREATE INDEX item_resources_resource ON item_resources(resource_id);
+
+  CREATE TABLE resource_shelves (
+    resource_id INTEGER NOT NULL REFERENCES resources(id),
+    shelf TEXT NOT NULL,
+    subkind TEXT,
+    evidence TEXT NOT NULL,
+    PRIMARY KEY (resource_id, shelf)
+  );
+
+  -- Every opinion, Mack's or imported, as an event. The latest event per target and kind wins;
+  -- nothing is ever edited, so the history of a rating is never lost.
+  CREATE TABLE judgements (
+    id INTEGER PRIMARY KEY,
+    target_kind TEXT NOT NULL CHECK (target_kind IN ('resource', 'item', 'media')),
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('verdict', 'good_bit', 'note', 'label')),
+    value TEXT NOT NULL,
+    note TEXT,
+    source TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX judgements_target ON judgements(target_kind, target_key);
+  CREATE UNIQUE INDEX judgements_imported_once
+    ON judgements(source, target_kind, target_key, kind, value) WHERE source <> 'mack';
+  CREATE TRIGGER judgements_no_update BEFORE UPDATE ON judgements
+    BEGIN SELECT RAISE(ABORT, 'judgements are append-only'); END;
+  CREATE TRIGGER judgements_no_delete BEFORE DELETE ON judgements
+    BEGIN SELECT RAISE(ABORT, 'judgements are append-only'); END;
+
+  CREATE VIRTUAL TABLE items_fts USING fts5(text, quoted_text, author, content='items', content_rowid='id');
+  CREATE TRIGGER items_fts_insert AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
+  END;
+  CREATE TRIGGER items_fts_update AFTER UPDATE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, text, quoted_text, author) VALUES ('delete', old.id, old.text, old.quoted_text, old.author);
+    INSERT INTO items_fts(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
+  END;
+  `,
+];
+
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+export function openTroveDb(filePath: string = troveDbPath()): DatabaseSync {
+  if (filePath !== ':memory:') fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(filePath);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+  migrate(db);
+  return db;
+}
+
+function migrate(db: DatabaseSync): void {
+  const row = db.prepare('PRAGMA user_version').get() as { user_version: number };
+  for (let version = row.user_version; version < MIGRATIONS.length; version += 1) {
+    db.exec('BEGIN');
+    try {
+      db.exec(MIGRATIONS[version]);
+      db.exec(`PRAGMA user_version = ${version + 1}`);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+}
