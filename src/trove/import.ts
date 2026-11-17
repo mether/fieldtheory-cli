@@ -1,7 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { designSystemHits } from './design-systems.js';
 import type { SourceSave } from './ft-source.js';
-import { ghRepo, hostOf, isXUrl, normUrl, regDomain } from './url.js';
+import { ghRepo, hostOf, isXUrl, normUrl, regDomain, tweetIdOf } from './url.js';
 
 export interface ImportStats {
   saves: number;
@@ -27,6 +27,8 @@ function shelfFor(key: string, url: string, evidence: string): string {
 }
 
 function resourceFor(url: string, designSystem: boolean): { key: string; kind: string; name: string } {
+  const tweetId = tweetIdOf(url);
+  if (tweetId) return { key: `x:${tweetId}`, kind: 'tweet', name: `x:${tweetId}` };
   const repo = ghRepo(url);
   if (repo) return { key: `github.com/${repo}`, kind: 'repo', name: repo };
   // A design system is the whole site; any other link is the page itself.
@@ -76,7 +78,9 @@ class Importer {
       save.postedAt ?? null, save.firstSeenAt ?? null, save.mediaCount, this.now);
     const { id: itemId } = this.itemId.get(save.source, save.sourceId) as { id: number };
 
-    const outbound = (urls: string[], via: Via) => urls.filter((u) => !isXUrl(u)).map((url) => ({ url, via }));
+    // In a bookmark, X links are the post itself or its thread. In a note, an X post is the thing Mack saved.
+    const keep = (u: string) => !isXUrl(u) || (save.source !== 'x' && tweetIdOf(u) !== undefined);
+    const outbound = (urls: string[], via: Via) => urls.filter(keep).map((url) => ({ url, via }));
     const links = [...outbound(save.links, 'link'), ...outbound(save.quotedLinks, 'quoted-link')];
     const dsByUrl = new Map(designSystemHits(links.map((l) => l.url), `${save.text}\n${save.quotedText}`).map((h) => [h.url, h]));
     if (dsByUrl.size > 0) this.designSystemSaves += 1;

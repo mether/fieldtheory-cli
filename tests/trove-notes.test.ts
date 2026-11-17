@@ -25,3 +25,25 @@ test('notes import: notes become saves keyed by note id, and their links become 
   const rows = db.prepare("SELECT i.source, i.source_id, r.key FROM items i JOIN item_resources ir ON ir.item_id = i.id JOIN resources r ON r.id = ir.resource_id").all();
   assert.deepEqual(rows.map((r) => ({ ...r })), [{ source: 'apple-notes', source_id: 'a', key: 'beui.dev' }]);
 });
+
+test('notes links: plain-text URLs count, truncated display text does not', async () => {
+  const { noteToSave } = await import('../src/trove/notes-source.js');
+  const s = noteToSave({ id: 'n', title: 't', text: 't\nsee www.beui.dev/badge, and `https://a.dev/x` and https://reddit.com/r/foo/comm…', links: [] });
+  assert.deepEqual(s.links, ['https://www.beui.dev/badge', 'https://a.dev/x']);
+});
+
+test('notes import: an X post link in a note becomes a tweet resource; X links in a bookmark stay dropped', async () => {
+  const { openTroveDb } = await import('../src/trove/db.js');
+  const { importSaves } = await import('../src/trove/import.js');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const db = openTroveDb(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trove-notes-x-')), 'trove.db'));
+  const base = { text: '', quotedText: '', quotedLinks: [], mediaCount: 0 };
+  async function* saves() {
+    yield { ...base, source: 'apple-notes' as const, sourceId: 'n1', links: ['https://twitter.com/a/status/123?s=21', 'https://x.com/a'] };
+    yield { ...base, source: 'x' as const, sourceId: '9', links: ['https://x.com/b/status/456'] };
+  }
+  await importSaves(db, saves());
+  const rows = db.prepare('SELECT i.source_id, r.key, r.kind FROM item_resources ir JOIN items i ON i.id = ir.item_id JOIN resources r ON r.id = ir.resource_id').all();
+  assert.deepEqual(rows.map((r) => ({ ...r })), [{ source_id: 'n1', key: 'x:123', kind: 'tweet' }]);
+});

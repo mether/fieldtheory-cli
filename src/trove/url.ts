@@ -26,6 +26,13 @@ export function isXUrl(url: string): boolean {
   return X_HOST.test(hostOf(url));
 }
 
+/** The post id of an X/Twitter status link, else undefined. */
+export function tweetIdOf(url: string): string | undefined {
+  const u = parse(url);
+  if (!u || !X_HOST.test(u.hostname.toLowerCase())) return undefined;
+  return /\/status(?:es)?\/(\d+)/.exec(u.pathname)?.[1];
+}
+
 export function normUrl(url: string): string {
   const u = parse(url);
   if (!u) return url;

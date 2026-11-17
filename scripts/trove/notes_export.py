@@ -9,6 +9,7 @@ dropped, and every note is secret-scrubbed (per note, then corpus-wide) before i
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 
@@ -76,6 +77,20 @@ def scrub(recs):
     return recs
 
 
+def card_links(copy):
+    """Link-preview cards keep their URL in an attachment row, not in the note text, and the parser skips them."""
+    con = sqlite3.connect(f"file:{copy}?mode=ro", uri=True)
+    try:
+        rows = con.execute("""SELECT n.ZIDENTIFIER, a.ZURLSTRING FROM ZICCLOUDSYNCINGOBJECT a
+                              JOIN ZICCLOUDSYNCINGOBJECT n ON n.Z_PK = a.ZNOTE WHERE a.ZURLSTRING IS NOT NULL""").fetchall()
+    finally:
+        con.close()
+    out = {}
+    for note_id, url in rows:
+        out.setdefault(note_id, []).append(url)
+    return out
+
+
 def load(fixture):
     if fixture:
         return [to_plain(r) for r in json.load(open(fixture))]
@@ -85,7 +100,11 @@ def load(fixture):
     try:
         parser = AppleNotesParser(copy)
         parser.load_data()
-        return [to_record(n) for n in parser.notes]
+        cards = card_links(copy)
+        recs = [to_record(n) for n in parser.notes]
+        for rec in recs:
+            rec["links"] += [u for u in cards.get(rec["id"], []) if u not in rec["links"]]
+        return recs
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
