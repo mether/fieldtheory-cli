@@ -956,3 +956,39 @@ test('classify-taste --dry-run is not blocked by another ft writer', async () =>
     else process.env.FT_WRITER_LOCK_WAIT_SECONDS = previousWait;
   }
 });
+
+test('sync --classify: the taste pass runs inside the sync writer lock without waiting', async () => {
+  const { acquireWriterLock } = await import('../src/writer-lock.js');
+  const previous = process.env.FT_DATA_DIR;
+  const previousWait = process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-sync-classify-lock-'));
+  process.env.FT_DATA_DIR = `${dir}/`;
+  process.env.FT_WRITER_LOCK_WAIT_SECONDS = '0';
+  const outer = await acquireWriterLock({ dir, command: 'sync', waitMs: 0 });
+  try {
+    assert.equal(outer.acquired, true);
+    const result = await runTasteClassify(optionsFor(
+      [bookmark('sc-b1', [photo('sc-p1')])],
+      [manifest('tweet-sc-b1', 'sc-p1', '/tmp/sc.jpg')],
+      {
+        store: new FakeStore(),
+        dbPath: path.join(dir, '.', 'bookmarks.db'),
+        abortConsecutiveFailures: 0,
+        abortFailureRate: 0,
+        abortOffTopicShare: 0,
+        expectedCostUsd: 0,
+        abortStallSeconds: 0,
+        engine: async () => ({ ok: true, record: baseRecord() }),
+      },
+    ));
+    assert.notEqual(result.skippedDueToLock, true);
+    assert.equal(result.tagged, 1);
+    assert.ok(fs.existsSync(path.join(dir, 'writer.lock')), 'the outer sync still holds the lock');
+  } finally {
+    if (outer.acquired) outer.lock.release();
+    if (previous === undefined) delete process.env.FT_DATA_DIR;
+    else process.env.FT_DATA_DIR = previous;
+    if (previousWait === undefined) delete process.env.FT_WRITER_LOCK_WAIT_SECONDS;
+    else process.env.FT_WRITER_LOCK_WAIT_SECONDS = previousWait;
+  }
+});

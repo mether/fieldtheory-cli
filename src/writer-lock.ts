@@ -82,6 +82,11 @@ function reentrantLock(): WriterLock {
 function tryAcquire(lockPath: string, command: string): WriterLockResult {
   // A nested writer in the same process (sync --classify runs the taste pass) shares the lock.
   if (heldDepth > 0 && heldPath === lockPath) return { acquired: true, lock: reentrantLock() };
+  const ownFile = readHolder(lockPath);
+  if (ownFile?.pid === process.pid) {
+    heldPath = lockPath;
+    return { acquired: true, lock: reentrantLock() };
+  }
 
   let reclaimed: WriterLockHolder | undefined;
   for (;;) {
@@ -115,7 +120,7 @@ export async function acquireWriterLock(options: AcquireWriterLockOptions): Prom
   const waitMs = options.waitMs ?? 0;
   const pollMs = options.pollMs ?? 2_000;
   fs.mkdirSync(options.dir, { recursive: true, mode: 0o700 });
-  const lockPath = path.join(options.dir, WRITER_LOCK_FILE);
+  const lockPath = path.join(fs.realpathSync(path.resolve(options.dir)), WRITER_LOCK_FILE);
   const deadline = Date.now() + waitMs;
   for (;;) {
     const result = tryAcquire(lockPath, options.command);

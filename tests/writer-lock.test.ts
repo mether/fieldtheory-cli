@@ -81,3 +81,11 @@ test('writer lock: is re-entrant in one process and released only by the outermo
   outer.lock.release();
   assert.equal(fs.existsSync(path.join(dir, WRITER_LOCK_FILE)), false);
 });
+
+test('writer lock: a lock file that holds this process id is re-entrant', async () => {
+  const dir = await tempDir();
+  plantLock(dir, process.pid);
+  const result = await acquireWriterLock({ dir, command: 'classify-taste', waitMs: 0 });
+  assert.equal(result.acquired, true);
+  if (result.acquired) result.lock.release();
+});
