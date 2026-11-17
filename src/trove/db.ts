@@ -83,6 +83,34 @@ const MIGRATIONS: string[] = [
     INSERT INTO items_fts(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
   END;
   `,
+  // 2: the component map. Rows are replaced on each catalog refresh; judgements about a component
+  // point at "<resource key>/<name>", never at the row id.
+  `
+  CREATE TABLE components (
+    id INTEGER PRIMARY KEY,
+    resource_id INTEGER NOT NULL REFERENCES resources(id),
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    title TEXT,
+    description TEXT,
+    kind TEXT,
+    kind_group TEXT,
+    categories_json TEXT NOT NULL DEFAULT '[]',
+    dependencies_json TEXT NOT NULL DEFAULT '[]',
+    item_url TEXT,
+    is_pro INTEGER NOT NULL DEFAULT 0,
+    fetched_at TEXT NOT NULL,
+    UNIQUE (resource_id, name)
+  );
+  CREATE INDEX components_kind ON components(kind);
+  CREATE VIRTUAL TABLE components_fts USING fts5(name, title, description, content='components', content_rowid='id');
+  CREATE TRIGGER components_fts_insert AFTER INSERT ON components BEGIN
+    INSERT INTO components_fts(rowid, name, title, description) VALUES (new.id, new.name, new.title, new.description);
+  END;
+  CREATE TRIGGER components_fts_delete AFTER DELETE ON components BEGIN
+    INSERT INTO components_fts(components_fts, rowid, name, title, description) VALUES ('delete', old.id, old.name, old.title, old.description);
+  END;
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;
