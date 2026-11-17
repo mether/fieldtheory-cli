@@ -45,7 +45,7 @@ export function applyRegistryFacts(db: DatabaseSync, directory: RegistryEntry[])
   }
   const resources = db.prepare(`
     SELECT r.id, r.key, r.facts_json FROM resources r
-    JOIN resource_shelves s ON s.resource_id = r.id AND s.shelf = 'design-systems'`).all() as Array<{ id: number; key: string; facts_json: string }>;
+    JOIN resource_shelves s ON s.resource_id = r.id AND s.shelf LIKE 'design-systems%'`).all() as Array<{ id: number; key: string; facts_json: string }>;
   const update = db.prepare('UPDATE resources SET facts_json = ? WHERE id = ?');
   let matched = 0;
   db.exec('BEGIN');

@@ -109,3 +109,10 @@ test('registry facts: a shelved design system gets its shadcn directory entry; o
   const facts = JSON.parse((db.prepare("SELECT facts_json FROM resources WHERE key = 'beui.dev'").get() as { facts_json: string }).facts_json);
   assert.equal(facts.shadcnRegistry.healthScore, 97.5);
 });
+
+test('import: a match from tweet text alone goes to the review shelf, not the design-system shelf', async () => {
+  const db = tempDb();
+  await importSaves(db, from([save({ sourceId: '3', text: 'the best design system I have seen', links: ['https://example.org/'] })]));
+  const row = db.prepare('SELECT shelf, evidence FROM resource_shelves').get() as { shelf: string; evidence: string };
+  assert.deepEqual({ ...row }, { shelf: 'design-systems:review', evidence: 'text-context' });
+});

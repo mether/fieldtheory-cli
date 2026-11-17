@@ -13,6 +13,9 @@ export interface ImportStats {
 
 type Via = 'link' | 'quoted-link';
 
+export const SHELF = 'design-systems';
+export const REVIEW_SHELF = 'design-systems:review';
+
 function resourceFor(url: string, designSystem: boolean): { key: string; kind: string; name: string } {
   const repo = ghRepo(url);
   if (repo) return { key: `github.com/${repo}`, kind: 'repo', name: repo };
@@ -53,7 +56,7 @@ class Importer {
     this.resourceId = db.prepare('SELECT id FROM resources WHERE key = ?');
     this.link = db.prepare('INSERT OR IGNORE INTO item_resources (item_id, resource_id, url, via) VALUES (?, ?, ?, ?)');
     this.shelve = db.prepare(`
-      INSERT INTO resource_shelves (resource_id, shelf, subkind, evidence) VALUES (?, 'design-systems', ?, ?)
+      INSERT INTO resource_shelves (resource_id, shelf, subkind, evidence) VALUES (?, ?, ?, ?)
       ON CONFLICT (resource_id, shelf) DO NOTHING`);
   }
 
@@ -75,7 +78,8 @@ class Importer {
       const { id: resourceId } = this.resourceId.get(resource.key) as { id: number };
       this.link.run(itemId, resourceId, url, via);
       if (ds) {
-        this.shelve.run(resourceId, ds.kind, ds.evidence);
+        // Tweet text alone was wrong in 2 of 3 misses in the 2026-11-17 hand check, so it needs Mack's review first.
+        this.shelve.run(resourceId, ds.evidence === 'text-context' ? REVIEW_SHELF : SHELF, ds.kind, ds.evidence);
         this.designSystemKeys.add(resource.key);
       }
     }

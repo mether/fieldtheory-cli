@@ -16,7 +16,9 @@ const DS_DENY = new Set(['mattrothenberg.com', 'artblocks.io', 'conductor.build'
   'cerealbox39/ui-editor', 'jason-uxui/gray-ui-csm', 'crm-customer-ui.vercel.app', 'kasada/design-registry',
   'namethatui.com', 'zoom-chart-demo.vercel.app', 'landing.love', 'learn-ui.com', 'interfaces.dev', 'interfacecraft.dev',
   'neuform.ai', 'aianddesign.systems', 'codedvisuals.com', 'lab.anishfn.ink', 'lab.xevrion.dev', 'devl.dev',
-  'designeer.xyz', 'dejiajetomobi.com', 'anmol16.workers.dev', 'sanchomuzax/hermes-webui', 'carmahhawwari/ui-design-brain']);
+  'designeer.xyz', 'dejiajetomobi.com', 'anmol16.workers.dev', 'sanchomuzax/hermes-webui', 'carmahhawwari/ui-design-brain',
+  // Checked by hand on 2026-11-17: an Open Graph image tool and an app builder.
+  'ogkit.dev', 'v0.app']);
 const NOT_DS_HOST = new Set(['github.com', 'vercel.app', 'x.com', 'youtube.com', 'figma.com', 'npmjs.com', 'gist.github.com']);
 
 export type DesignSystemKind = 'shadcn-registry' | 'design-system' | 'ui-kit' | 'component-library';
