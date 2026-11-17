@@ -128,3 +128,22 @@ test('design-system rules: "registry" in an article path is not a component regi
   assert.deepEqual(designSystemHits(['https://github.blog/changelog/2021-03-15-dependabot-private-registry-support-public-beta/'], ''), []);
   assert.equal(designSystemHits(['https://registry.example.dev/'], '')[0]?.evidence, 'url:registry');
 });
+
+test('design-system rules: an X post link is never a design system', () => {
+  assert.deepEqual(designSystemHits(['https://twitter.com/a/status/1177279845648281600'], 'new shadcn registry'), []);
+});
+
+test('design-system rules: each workers.dev site is its own entity, and a denied domain covers its subdomains', () => {
+  assert.equal(designSystemHits(['https://acme-ui.someone.workers.dev/'], '')[0]?.entity, 'acme-ui.someone.workers.dev');
+  assert.deepEqual(designSystemHits(['https://morph-ui.anmol16.workers.dev/'], 'shadcn components'), []);
+});
+
+test('import: a design system on a named subdomain is that subdomain, not the company', async () => {
+  const db = (await import('../src/trove/db.js')).openTroveDb(path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trove-sub-')), 'trove.db'));
+  await importSaves(db, from([
+    save({ sourceId: '1', text: 'shadcn registry', links: ['https://ui.elevenlabs.io/r/orb.json'] }),
+    save({ sourceId: '2', links: ['https://www.beui.dev/components/badge'] }),
+  ]));
+  const keys = db.prepare("SELECT r.key FROM resources r JOIN resource_shelves s ON s.resource_id = r.id ORDER BY r.key").all().map((r) => (r as { key: string }).key);
+  assert.deepEqual(keys, ['beui.dev', 'ui.elevenlabs.io']);
+});

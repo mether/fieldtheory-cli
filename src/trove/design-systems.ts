@@ -1,4 +1,4 @@
-import { ghRepo, hostOf, pathOf, regDomain } from './url.js';
+import { ghRepo, hostOf, isXUrl, pathOf, regDomain } from './url.js';
 
 // Ported from research/scripts/inventory.py ds_entities (2026-11-17). The deny list holds
 // entities read by hand and judged not to be a design system or component library.
@@ -21,6 +21,8 @@ const DS_DENY = new Set(['mattrothenberg.com', 'artblocks.io', 'conductor.build'
   'ogkit.dev', 'v0.app',
   // Found in Apple Notes on 2026-11-17: Ubiquiti's site and a code-splitting library.
   'ui.com', 'gregberge/loadable-components']);
+/** A denied domain also denies its subdomains. */
+const denied = (host: string) => DS_DENY.has(host) || [...DS_DENY].some((d) => host.endsWith(`.${d}`));
 const NOT_DS_HOST = new Set(['github.com', 'vercel.app', 'x.com', 'youtube.com', 'figma.com', 'npmjs.com', 'gist.github.com']);
 
 export type DesignSystemKind = 'shadcn-registry' | 'design-system' | 'ui-kit' | 'component-library';
@@ -51,6 +53,19 @@ function kindFor(textLower: string, blob: string): DesignSystemKind {
   return 'component-library';
 }
 
+/**
+ * The site a design system lives on. Usually the registrable domain, so www and page paths merge.
+ * When the subdomain itself names the system (ui.elevenlabs.io, atlaskit.atlassian.com), the
+ * subdomain is the system and the parent domain is only the company.
+ */
+export function siteEntity(host: string): string {
+  const domain = regDomain(host);
+  const sub = host.endsWith(`.${domain}`) ? host.slice(0, -(domain.length + 1)) : '';
+  if (!sub) return domain;
+  const label = `${sub}.`;
+  return DS_HOST.test(label) || /kit\./.test(label) || DS_SEED.test(sub) ? host : domain;
+}
+
 /** Design-system entities among a save's outbound links. Entity = GitHub owner/repo, else registrable domain. */
 export function designSystemHits(outboundLinks: string[], text: string): DesignSystemHit[] {
   const textual = DS_TEXT.test(text);
@@ -60,8 +75,9 @@ export function designSystemHits(outboundLinks: string[], text: string): DesignS
     const host = hostOf(url);
     const path = pathOf(url);
     const repo = ghRepo(url);
-    const entity = repo ?? regDomain(host);
-    if (DS_DENY.has(entity) || DS_DENY.has(host) || COLL_HOST.test(host)) continue;
+    const entity = repo ?? siteEntity(host);
+    // An X post is a save, never a design system, even when a note mentions one beside it.
+    if (isXUrl(url) || DS_DENY.has(entity) || DS_DENY.has(regDomain(host)) || denied(host) || COLL_HOST.test(host)) continue;
     const evidence = evidenceFor(url, host, path, repo, textual, outboundLinks.length);
     if (evidence) hits.set(entity, { entity, kind: kindFor(textLower, host + path), evidence, url });
   }

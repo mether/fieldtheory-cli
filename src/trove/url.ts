@@ -1,7 +1,7 @@
 // Same rules as research/scripts/inventory.py (2026-11-17), so Trove's counts stay comparable.
 
 const KEEP_FULL = ['vercel.app', 'github.io', 'netlify.app', 'pages.dev', 'framer.website', 'framer.ai', 'framer.app',
-  'webflow.io', 'notion.site', 'substack.com', 'medium.com', 'super.site', 'lovable.app', 'replit.app', 'fly.dev'];
+  'webflow.io', 'notion.site', 'substack.com', 'medium.com', 'super.site', 'lovable.app', 'replit.app', 'fly.dev', 'workers.dev'];
 const TWO_LEVEL = ['co.uk', 'com.au', 'co.jp', 'com.br', 'co.in', 'co.nz'];
 const GH_RESERVED = new Set(['orgs', 'settings', 'features', 'topics', 'sponsors', 'marketplace', 'apps', 'collections', 'trending', 'search']);
 const X_HOST = /^(www\.|mobile\.)?(x|twitter)\.com$/;

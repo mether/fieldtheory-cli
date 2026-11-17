@@ -1,7 +1,7 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import { designSystemHits } from './design-systems.js';
 import type { SourceSave } from './ft-source.js';
-import { ghRepo, hostOf, isXUrl, normUrl, regDomain, tweetIdOf } from './url.js';
+import { ghRepo, isXUrl, normUrl, tweetIdOf } from './url.js';
 
 export interface ImportStats {
   saves: number;
@@ -26,16 +26,13 @@ function shelfFor(key: string, url: string, evidence: string): string {
   return evidence === 'text-context' ? REVIEW_SHELF : SHELF;
 }
 
-function resourceFor(url: string, designSystem: boolean): { key: string; kind: string; name: string } {
+function resourceFor(url: string, designSystem?: string): { key: string; kind: string; name: string } {
   const tweetId = tweetIdOf(url);
   if (tweetId) return { key: `x:${tweetId}`, kind: 'tweet', name: `x:${tweetId}` };
   const repo = ghRepo(url);
   if (repo) return { key: `github.com/${repo}`, kind: 'repo', name: repo };
   // A design system is the whole site; any other link is the page itself.
-  if (designSystem) {
-    const domain = regDomain(hostOf(url));
-    return { key: domain, kind: 'site', name: domain };
-  }
+  if (designSystem) return { key: designSystem, kind: 'site', name: designSystem };
   const key = normUrl(url);
   return { key, kind: 'page', name: key };
 }
@@ -87,7 +84,7 @@ class Importer {
 
     for (const { url, via } of links) {
       const ds = dsByUrl.get(url);
-      const resource = resourceFor(url, Boolean(ds));
+      const resource = resourceFor(url, ds?.entity);
       this.upsertResource.run(resource.key, resource.kind, url, resource.name, this.now);
       const { id: resourceId } = this.resourceId.get(resource.key) as { id: number };
       this.link.run(itemId, resourceId, url, via);
