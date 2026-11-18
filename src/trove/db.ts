@@ -111,6 +111,31 @@ const MIGRATIONS: string[] = [
     INSERT INTO components_fts(components_fts, rowid, name, title, description) VALUES ('delete', old.id, old.name, old.title, old.description);
   END;
   `,
+  // 3: search. Word forms ("token" finds "tokens"), joined words ("dead simple sites" finds
+  // deadsimplesites.com) and one text vector per save. A vector is stale when its text_hash differs.
+  `
+  CREATE VIRTUAL TABLE items_words USING fts5(text, quoted_text, author, content='items', content_rowid='id', tokenize='porter unicode61');
+  CREATE VIRTUAL TABLE items_joined USING fts5(text, quoted_text, content='items', content_rowid='id', tokenize='trigram');
+  INSERT INTO items_words(items_words) VALUES ('rebuild');
+  INSERT INTO items_joined(items_joined) VALUES ('rebuild');
+  CREATE TRIGGER items_search_insert AFTER INSERT ON items BEGIN
+    INSERT INTO items_words(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
+    INSERT INTO items_joined(rowid, text, quoted_text) VALUES (new.id, new.text, new.quoted_text);
+  END;
+  CREATE TRIGGER items_search_update AFTER UPDATE ON items BEGIN
+    INSERT INTO items_words(items_words, rowid, text, quoted_text, author) VALUES ('delete', old.id, old.text, old.quoted_text, old.author);
+    INSERT INTO items_words(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
+    INSERT INTO items_joined(items_joined, rowid, text, quoted_text) VALUES ('delete', old.id, old.text, old.quoted_text);
+    INSERT INTO items_joined(rowid, text, quoted_text) VALUES (new.id, new.text, new.quoted_text);
+  END;
+
+  CREATE TABLE item_vectors (
+    item_id INTEGER PRIMARY KEY REFERENCES items(id),
+    model TEXT NOT NULL,
+    text_hash TEXT NOT NULL,
+    vector BLOB NOT NULL
+  );
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

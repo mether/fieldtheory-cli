@@ -5,7 +5,9 @@ import type { Command } from 'commander';
 import { twitterBookmarksCachePath } from '../paths.js';
 import { openTroveDb, troveDbPath } from './db.js';
 import { readFtSaves } from './ft-source.js';
+import { embedPending, embedQuery, startEmbedServer } from './embed.js';
 import { findComponents } from './find.js';
+import { searchItems } from './search.js';
 import { importSaves } from './import.js';
 import { importCurateLabels, readCurateDecisions } from './mack-taste.js';
 import { readAppleNotes } from './notes-source.js';
@@ -34,6 +36,50 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
         const stats = await importSaves(db, source === 'x' ? readFtSaves(twitterBookmarksCachePath()) : readAppleNotes());
         const labels = source === 'x' && fs.existsSync(CURATE_DECISIONS) ? importCurateLabels(db, readCurateDecisions(CURATE_DECISIONS)) : 0;
         console.log(`trove ${source}: ${stats.newSaves} new of ${stats.saves} saves, ${stats.designSystems} design systems${labels ? `, ${labels} new labels` : ''} (${Date.now() - started} ms)`);
+      }
+    }));
+
+  trove
+    .command('embed')
+    .description('Make a local text vector for each new or changed save (llama.cpp, nothing leaves the machine)')
+    .action(safe(async () => {
+      const started = Date.now();
+      const server = await startEmbedServer();
+      try {
+        const stats = await embedPending(openTroveDb(), server.embed);
+        console.log(`trove embed: ${stats.embedded} embedded, ${stats.current} already current (${Date.now() - started} ms)`);
+      } finally {
+        server.stop();
+      }
+    }));
+
+  trove
+    .command('search')
+    .description('Search saves by meaning and by words: X bookmarks and Apple Notes')
+    .argument('<query...>')
+    .option('--limit <n>', 'results', '10')
+    .option('--json', 'JSON output')
+    .option('--words-only', 'skip the vector lane (no model needed)')
+    .action(safe(async (query: string[], options: { limit: string; json?: boolean; wordsOnly?: boolean }) => {
+      const text = query.join(' ');
+      let vector: Float32Array | null = null;
+      let note = '';
+      if (!options.wordsOnly) {
+        try {
+          vector = await embedQuery(text);
+        } catch (error) {
+          note = `vector lane off: ${(error as Error).message.split('\n')[0]}`;
+        }
+      }
+      const hits = searchItems(openTroveDb(), text, vector, Number(options.limit));
+      if (options.json) {
+        console.log(JSON.stringify({ query: text, vectorLane: vector !== null, note: note || undefined, hits }, null, 1));
+        return;
+      }
+      if (note) console.error(note);
+      for (const [i, h] of hits.entries()) {
+        const where = h.source === 'x' ? `https://x.com/i/status/${h.sourceId}` : `${h.source}:${h.sourceId}`;
+        console.log(`${String(i + 1).padStart(2)}. ${h.author && h.source === 'x' ? `@${h.author} ` : ''}${h.text.replace(/\s+/g, ' ').slice(0, 140)}\n    ${where}`);
       }
     }));
 
