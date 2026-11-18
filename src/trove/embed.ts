@@ -88,13 +88,38 @@ export async function startEmbedServer(model = EMBED_MODEL): Promise<{ embed: Em
     throw error;
   }
   failed.catch(() => undefined);
-  const embed: Embed = async (texts) => {
+  const post: Post = async (texts) => {
     const res = await fetch(`${base}/v1/embeddings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ input: texts }) });
-    if (!res.ok) throw new Error(`llama-server: HTTP ${res.status}`);
-    const body = await res.json() as { data: Array<{ index: number; embedding: number[] }> };
-    return body.data.sort((a, b) => a.index - b.index).map((d) => normalise(d.embedding));
+    const body = await res.json() as { data?: Array<{ index: number; embedding: number[] }>; error?: { message: string; n_prompt_tokens?: number; n_ctx?: number } };
+    if (!res.ok || !body.data) return { error: { message: body.error?.message ?? `HTTP ${res.status}`, tokens: body.error?.n_prompt_tokens, limit: body.error?.n_ctx } };
+    return { vectors: body.data.sort((a, b) => a.index - b.index).map((d) => normalise(d.embedding)) };
   };
-  return { embed, stop: () => child.kill() };
+  return { embed: fitting(post), stop: () => child.kill() };
+}
+
+export type Post = (texts: string[]) => Promise<{ vectors: Float32Array[] } | { error: { message: string; tokens?: number; limit?: number } }>;
+
+/**
+ * The model reads at most 2,048 tokens, and dense text (code, URLs, emoji) packs more tokens
+ * per character than prose. When a batch fails, each text is sent alone and shortened in
+ * proportion to its overrun until it fits.
+ */
+export function fitting(post: Post): Embed {
+  return async (texts) => {
+    const batch = await post(texts);
+    if ('vectors' in batch) return batch.vectors;
+    const out: Float32Array[] = [];
+    for (let text of texts) {
+      for (let attempt = 0; ; attempt += 1) {
+        const one = await post([text]);
+        if ('vectors' in one) { out.push(one.vectors[0]); break; }
+        const { tokens, limit, message } = one.error;
+        if (!tokens || !limit || attempt >= 4) throw new Error(`llama-server: ${message}`);
+        text = text.slice(0, Math.floor(text.length * (limit / tokens) * 0.9));
+      }
+    }
+    return out;
+  };
 }
 
 /** One query vector from a cold start (about 0.7 s on an M-series Mac). */

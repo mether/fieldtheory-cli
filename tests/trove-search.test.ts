@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openTroveDb } from '../src/trove/db.js';
 import { fetchArticles, pendingArticles, RateLimited } from '../src/trove/articles.js';
-import { embedPending, normalise, type Embed } from '../src/trove/embed.js';
+import { embedPending, fitting, normalise, type Embed, type Post } from '../src/trove/embed.js';
 import { contentWords, fuse, joinedLane, searchItems, vectorLane, wordsLane } from '../src/trove/search.js';
 
 function tempDb(): DatabaseSync {
@@ -93,4 +93,18 @@ test('articles: a rate limit stops the run and a failed read stays pending', asy
   assert.equal(pendingArticles(db).length, 2);
   const limited = async () => { throw new RateLimited('429'); };
   assert.equal((await fetchArticles(db, limited)).stoppedBy, '429');
+});
+
+test('embed: a text over the model limit is shortened until it fits, and the rest of its batch still embeds', async () => {
+  const limit = 100; // characters stand in for tokens
+  const sent: string[][] = [];
+  const post: Post = async (texts) => {
+    sent.push(texts);
+    const long = texts.find((t) => t.length > limit);
+    return long ? { error: { message: 'too large', tokens: long.length, limit } } : { vectors: texts.map(() => normalise([1, 0])) };
+  };
+  const vectors = await fitting(post)(['short', 'x'.repeat(250), 'also short']);
+  assert.equal(vectors.length, 3);
+  assert.ok(sent.flat().some((t) => t.startsWith('x') && t.length <= limit));
+  await assert.rejects(fitting(async () => ({ error: { message: 'model gone' } }))(['a']), /model gone/);
 });
