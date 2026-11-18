@@ -65,6 +65,8 @@ export interface SearchHit {
   text: string;
   postedAt: string | null;
   liked: boolean;
+  /** The start of the X article body (title first), or '' when the save is not an article. */
+  article: string;
 }
 
 /** Ranked saves for a query. Without a query vector it falls back to the two word lanes. */
@@ -76,9 +78,9 @@ export function searchItems(db: DatabaseSync, query: string, queryVector: Float3
   const liked = likedItemIds(db);
   const found = fuse(lanes);
   const ids = fuse([...lanes, { ids: found.filter((id) => liked.has(id)), weight: 1 }]).slice(0, limit);
-  const get = db.prepare('SELECT id, source, source_id, url, author, text, posted_at FROM items WHERE id = ?');
+  const get = db.prepare('SELECT id, source, source_id, url, author, text, posted_at, article_text FROM items WHERE id = ?');
   return ids.map((id) => {
-    const r = get.get(id) as { id: number; source: string; source_id: string; url: string | null; author: string | null; text: string; posted_at: string | null };
-    return { id: r.id, source: r.source, sourceId: r.source_id, url: r.url, author: r.author, text: r.text, postedAt: r.posted_at, liked: liked.has(r.id) };
+    const r = get.get(id) as { id: number; source: string; source_id: string; url: string | null; author: string | null; text: string; posted_at: string | null; article_text: string };
+    return { id: r.id, source: r.source, sourceId: r.source_id, url: r.url, author: r.author, text: r.text, postedAt: r.posted_at, liked: liked.has(r.id), article: r.article_text.slice(0, 300) };
   });
 }

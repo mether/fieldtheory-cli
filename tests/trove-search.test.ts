@@ -81,7 +81,9 @@ test('articles: a fetched article body is searchable; posts without one are not 
   assert.deepEqual(pendingArticles(db).sort(), ['10', '11']);
   assert.deepEqual(await fetchArticles(db, read), { fetched: 1, empty: 1, failed: 0, left: 0 });
   assert.deepEqual(pendingArticles(db), []);
-  assert.equal(searchItems(db, 'lovable color', null, 1)[0]?.sourceId, '10');
+  const [hit] = searchItems(db, 'lovable color', null, 1);
+  assert.equal(hit?.sourceId, '10');
+  assert.equal(hit?.article, 'Colour\n\nwe rebuilt lovable entire color system');
 });
 
 test('articles: a rate limit stops the run and a failed read stays pending', async () => {
