@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { openTroveDb } from '../src/trove/db.js';
+import { fetchArticles, pendingArticles, RateLimited } from '../src/trove/articles.js';
 import { embedPending, normalise, type Embed } from '../src/trove/embed.js';
 import { contentWords, fuse, joinedLane, searchItems, vectorLane, wordsLane } from '../src/trove/search.js';
 
@@ -69,4 +70,27 @@ test('search: the vector lane finds a save that shares no word with the query', 
   assert.equal(vectorLane(db, query)[0], logo);
   assert.equal(searchItems(db, 'logo motion', query, 1)[0].id, logo);
   assert.deepEqual(searchItems(db, 'logo motion', null, 1), []);
+});
+
+test('articles: a fetched article body is searchable; posts without one are not fetched twice', async () => {
+  const db = tempDb();
+  add(db, '10', 'x.com/i/article/2066852067671445504');
+  add(db, '11', 'x.com/i/article/999');
+  add(db, '12', 'not an article');
+  const read = async (id: string) => (id === '10' ? { title: 'Colour', text: 'we rebuilt lovable entire color system' } : null);
+  assert.deepEqual(pendingArticles(db).sort(), ['10', '11']);
+  assert.deepEqual(await fetchArticles(db, read), { fetched: 1, empty: 1, failed: 0, left: 0 });
+  assert.deepEqual(pendingArticles(db), []);
+  assert.equal(searchItems(db, 'lovable color', null, 1)[0]?.sourceId, '10');
+});
+
+test('articles: a rate limit stops the run and a failed read stays pending', async () => {
+  const db = tempDb();
+  add(db, '20', 'x.com/i/article/1');
+  add(db, '21', 'x.com/i/article/2');
+  const failing = async () => { throw new Error('post deleted'); };
+  assert.equal((await fetchArticles(db, failing)).failed, 2);
+  assert.equal(pendingArticles(db).length, 2);
+  const limited = async () => { throw new RateLimited('429'); };
+  assert.equal((await fetchArticles(db, limited)).stoppedBy, '429');
 });

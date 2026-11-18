@@ -113,20 +113,24 @@ const MIGRATIONS: string[] = [
   `,
   // 3: search. Word forms ("token" finds "tokens"), joined words ("dead simple sites" finds
   // deadsimplesites.com) and one text vector per save. A vector is stale when its text_hash differs.
+  // X article bodies are fetched later (the post text is only the article link); a fetch that finds
+  // no article still sets article_fetched_at, so it is not retried.
   `
-  CREATE VIRTUAL TABLE items_words USING fts5(text, quoted_text, author, content='items', content_rowid='id', tokenize='porter unicode61');
-  CREATE VIRTUAL TABLE items_joined USING fts5(text, quoted_text, content='items', content_rowid='id', tokenize='trigram');
+  ALTER TABLE items ADD COLUMN article_text TEXT NOT NULL DEFAULT '';
+  ALTER TABLE items ADD COLUMN article_fetched_at TEXT;
+  CREATE VIRTUAL TABLE items_words USING fts5(text, quoted_text, article_text, author, content='items', content_rowid='id', tokenize='porter unicode61');
+  CREATE VIRTUAL TABLE items_joined USING fts5(text, quoted_text, article_text, content='items', content_rowid='id', tokenize='trigram');
   INSERT INTO items_words(items_words) VALUES ('rebuild');
   INSERT INTO items_joined(items_joined) VALUES ('rebuild');
   CREATE TRIGGER items_search_insert AFTER INSERT ON items BEGIN
-    INSERT INTO items_words(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
-    INSERT INTO items_joined(rowid, text, quoted_text) VALUES (new.id, new.text, new.quoted_text);
+    INSERT INTO items_words(rowid, text, quoted_text, article_text, author) VALUES (new.id, new.text, new.quoted_text, new.article_text, new.author);
+    INSERT INTO items_joined(rowid, text, quoted_text, article_text) VALUES (new.id, new.text, new.quoted_text, new.article_text);
   END;
   CREATE TRIGGER items_search_update AFTER UPDATE ON items BEGIN
-    INSERT INTO items_words(items_words, rowid, text, quoted_text, author) VALUES ('delete', old.id, old.text, old.quoted_text, old.author);
-    INSERT INTO items_words(rowid, text, quoted_text, author) VALUES (new.id, new.text, new.quoted_text, new.author);
-    INSERT INTO items_joined(items_joined, rowid, text, quoted_text) VALUES ('delete', old.id, old.text, old.quoted_text);
-    INSERT INTO items_joined(rowid, text, quoted_text) VALUES (new.id, new.text, new.quoted_text);
+    INSERT INTO items_words(items_words, rowid, text, quoted_text, article_text, author) VALUES ('delete', old.id, old.text, old.quoted_text, old.article_text, old.author);
+    INSERT INTO items_words(rowid, text, quoted_text, article_text, author) VALUES (new.id, new.text, new.quoted_text, new.article_text, new.author);
+    INSERT INTO items_joined(items_joined, rowid, text, quoted_text, article_text) VALUES ('delete', old.id, old.text, old.quoted_text, old.article_text);
+    INSERT INTO items_joined(rowid, text, quoted_text, article_text) VALUES (new.id, new.text, new.quoted_text, new.article_text);
   END;
 
   CREATE TABLE item_vectors (

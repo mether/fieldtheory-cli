@@ -5,6 +5,7 @@ import type { Command } from 'commander';
 import { twitterBookmarksCachePath } from '../paths.js';
 import { openTroveDb, troveDbPath } from './db.js';
 import { readFtSaves } from './ft-source.js';
+import { fetchArticles, readArticleWithXs } from './articles.js';
 import { embedPending, embedQuery, startEmbedServer } from './embed.js';
 import { findComponents } from './find.js';
 import { searchItems } from './search.js';
@@ -37,6 +38,15 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
         const labels = source === 'x' && fs.existsSync(CURATE_DECISIONS) ? importCurateLabels(db, readCurateDecisions(CURATE_DECISIONS)) : 0;
         console.log(`trove ${source}: ${stats.newSaves} new of ${stats.saves} saves, ${stats.designSystems} design systems${labels ? `, ${labels} new labels` : ''} (${Date.now() - started} ms)`);
       }
+    }));
+
+  trove
+    .command('articles')
+    .description('Fetch the text of saved X articles with the xs CLI (read-only; uses X\'s TweetDetail budget)')
+    .option('--limit <n>', 'most articles to fetch this run', '1000')
+    .action(safe(async (options: { limit: string }) => {
+      const stats = await fetchArticles(openTroveDb(), readArticleWithXs, Number(options.limit));
+      console.log(`trove articles: ${stats.fetched} fetched, ${stats.empty} without an article, ${stats.failed} failed, ${stats.left} left${stats.stoppedBy ? ` (stopped: ${stats.stoppedBy})` : ''}`);
     }));
 
   trove

@@ -19,8 +19,8 @@ export type Embed = (texts: string[]) => Promise<Float32Array[]>;
 
 const BATCH = 32;
 
-export function documentText(row: { author: string | null; text: string; quoted_text: string; links: string | null }): string {
-  const body = `${row.text}\n${row.quoted_text}`.trim().slice(0, 1800);
+export function documentText(row: { author: string | null; text: string; quoted_text: string; article_text: string; links: string | null }): string {
+  const body = `${row.text}\n${row.quoted_text}\n${row.article_text}`.trim().slice(0, 4000);
   return `title: ${row.author ? `@${row.author}` : 'none'} | text: ${body} ${(row.links ?? '').slice(0, 200)}`;
 }
 
@@ -37,9 +37,9 @@ export interface EmbedStats { embedded: number; current: number }
 /** Embeds every save that has no vector or whose text changed since its vector was made. */
 export async function embedPending(db: DatabaseSync, embed: Embed, model = path.basename(EMBED_MODEL)): Promise<EmbedStats> {
   const rows = db.prepare(`
-    SELECT i.id, i.author, i.text, i.quoted_text, group_concat(ir.url, ' ') AS links, v.text_hash
+    SELECT i.id, i.author, i.text, i.quoted_text, i.article_text, group_concat(ir.url, ' ') AS links, v.text_hash
     FROM items i LEFT JOIN item_resources ir ON ir.item_id = i.id LEFT JOIN item_vectors v ON v.item_id = i.id
-    GROUP BY i.id ORDER BY i.id`).all() as Array<{ id: number; author: string | null; text: string; quoted_text: string; links: string | null; text_hash: string | null }>;
+    GROUP BY i.id ORDER BY i.id`).all() as Array<{ id: number; author: string | null; text: string; quoted_text: string; article_text: string; links: string | null; text_hash: string | null }>;
   const pending = rows.map((r) => ({ id: r.id, doc: documentText(r), old: r.text_hash }))
     .map((r) => ({ ...r, hash: hash(`${model}\n${r.doc}`) }))
     .filter((r) => r.hash !== r.old);
@@ -66,7 +66,7 @@ async function freePort(): Promise<number> {
 /** Starts a private llama-server for bulk embedding. Call stop() when done. */
 export async function startEmbedServer(model = EMBED_MODEL): Promise<{ embed: Embed; stop: () => void }> {
   const port = await freePort();
-  const child = spawn('llama-server', ['-m', model, '--embedding', '--pooling', 'mean', '-c', '8192', '-b', '8192', '-ub', '2048',
+  const child = spawn('llama-server', ['-m', model, '--embedding', '--pooling', 'mean', '-c', '16384', '-b', '16384', '-ub', '4096',
     '--parallel', '4', '--host', '127.0.0.1', '--port', String(port)], { stdio: 'ignore' });
   const failed = new Promise<never>((_, reject) => {
     child.once('error', (e) => reject(new Error(`llama-server could not start (${e.message}); install it with: brew install llama.cpp`)));
