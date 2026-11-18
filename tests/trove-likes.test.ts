@@ -75,3 +75,12 @@ test('search: a liked save ranks above an equal match, and a liked non-match sta
   assert.equal(hits[0].liked, true);
   assert.deepEqual(hits.map((h) => h.sourceId).sort(), ['1', '2']);
 });
+
+test('misses: each logged miss is one JSON line, appended', async () => {
+  const { logMiss } = await import('../src/trove/misses.js');
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'trove-miss-')), 'misses.jsonl');
+  logMiss('pixel loading icons', 'https://x.com/i/status/1', null, file);
+  logMiss('braille spinner', null, 'answer only in the video', file);
+  const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.deepEqual(lines.map((l) => [l.query, l.found, l.note]), [['pixel loading icons', 'https://x.com/i/status/1', null], ['braille spinner', null, 'answer only in the video']]);
+});

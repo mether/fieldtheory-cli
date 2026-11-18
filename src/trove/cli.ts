@@ -9,6 +9,7 @@ import { fetchArticles, readArticleWithXs } from './articles.js';
 import { embedPending, embedQuery, startEmbedServer } from './embed.js';
 import { findComponents } from './find.js';
 import { NOTE_URL, setLike } from './likes.js';
+import { logMiss, missesPath } from './misses.js';
 import { searchItems } from './search.js';
 import { importSaves } from './import.js';
 import { importCurateLabels, readCurateDecisions } from './mack-taste.js';
@@ -115,6 +116,17 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
         return;
       }
       for (const r of results) console.log(`${r.outcome.padEnd(12)} ${r.target?.label ?? r.url}`);
+    }));
+
+  trove
+    .command('miss')
+    .description('Log a search that did not find what Mack meant, for the next search test set')
+    .argument('<query...>', 'the words that were searched')
+    .option('--found <url>', 'the save that was meant, when it was found another way')
+    .option('--note <text>', 'why it missed, if known')
+    .action(safe(async (query: string[], options: { found?: string; note?: string }) => {
+      logMiss(query.join(' '), options.found ?? null, options.note ?? null);
+      console.log(`logged to ${missesPath()}`);
     }));
 
   trove
