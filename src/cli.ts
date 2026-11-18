@@ -38,6 +38,7 @@ import { canonicalLibraryDir, dataDir, ensureDataDir, isFirstRun, migrateLegacyI
 import { PromptCancelledError, promptText } from './prompt.js';
 import { skillWithFrontmatter, installSkill, uninstallSkill } from './skill.js';
 import { registerCompanionCommands } from './companion-cli.js';
+import { registerTroveCommands } from './trove/cli.js';
 import { getPathReport } from './field-status.js';
 import { formatAgentContext, getAgentContext } from './agent-context.js';
 import { currentDocumentJson, formatCurrentDocumentSummary, isEditableCurrentSourcePath, readCurrentDocumentContext, readCurrentDocumentSummary } from './current.js';
@@ -2370,6 +2371,7 @@ export function buildCli() {
     }));
 
   registerCompanionCommands(program, safe);
+  registerTroveCommands(program, safe);
 
   // ── sample ──────────────────────────────────────────────────────────────
 
