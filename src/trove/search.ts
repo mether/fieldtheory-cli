@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { likedItemIds } from './likes.js';
 
 // Three lanes fused by weighted reciprocal rank. On the frozen 34-query set (eval/M3-NOTES.md),
 // vectors alone and this fusion both hit 24/34; the word lanes keep exact names safe.
@@ -63,6 +64,7 @@ export interface SearchHit {
   author: string | null;
   text: string;
   postedAt: string | null;
+  liked: boolean;
 }
 
 /** Ranked saves for a query. Without a query vector it falls back to the two word lanes. */
@@ -70,10 +72,13 @@ export function searchItems(db: DatabaseSync, query: string, queryVector: Float3
   const words = contentWords(query);
   const lanes = [{ ids: wordsLane(db, words), weight: 1 }, { ids: joinedLane(db, words), weight: 1 }];
   if (queryVector) lanes.push({ ids: vectorLane(db, queryVector), weight: 2 });
-  const ids = fuse(lanes).slice(0, limit);
+  // Saves Mack liked get one more lane, in their fused order, so a like lifts a match but never adds a non-match.
+  const liked = likedItemIds(db);
+  const found = fuse(lanes);
+  const ids = fuse([...lanes, { ids: found.filter((id) => liked.has(id)), weight: 1 }]).slice(0, limit);
   const get = db.prepare('SELECT id, source, source_id, url, author, text, posted_at FROM items WHERE id = ?');
   return ids.map((id) => {
     const r = get.get(id) as { id: number; source: string; source_id: string; url: string | null; author: string | null; text: string; posted_at: string | null };
-    return { id: r.id, source: r.source, sourceId: r.source_id, url: r.url, author: r.author, text: r.text, postedAt: r.posted_at };
+    return { id: r.id, source: r.source, sourceId: r.source_id, url: r.url, author: r.author, text: r.text, postedAt: r.posted_at, liked: liked.has(r.id) };
   });
 }

@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Command } from 'commander';
-import { twitterBookmarksCachePath } from '../paths.js';
+import { bookmarkMediaDir, twitterBookmarksCachePath } from '../paths.js';
 import { openTroveDb, troveDbPath } from './db.js';
 import { readFtSaves } from './ft-source.js';
 import { fetchArticles, readArticleWithXs } from './articles.js';
 import { embedPending, embedQuery, startEmbedServer } from './embed.js';
 import { findComponents } from './find.js';
+import { NOTE_URL, setLike } from './likes.js';
 import { searchItems } from './search.js';
 import { importSaves } from './import.js';
 import { importCurateLabels, readCurateDecisions } from './mack-taste.js';
@@ -83,7 +84,13 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
       }
       const hits = searchItems(openTroveDb(), text, vector, Number(options.limit));
       if (options.json) {
-        console.log(JSON.stringify({ query: text, vectorLane: vector !== null, note: note || undefined, hits }, null, 1));
+        const files = fs.existsSync(bookmarkMediaDir()) ? fs.readdirSync(bookmarkMediaDir()) : [];
+        const withMedia = hits.map((h) => ({
+          ...h,
+          link: h.source === 'x' ? `https://x.com/i/status/${h.sourceId}` : `${NOTE_URL}${h.sourceId}`,
+          media: h.source === 'x' ? files.filter((f) => f.startsWith(`${h.sourceId}-`)).map((f) => path.join(bookmarkMediaDir(), f)) : [],
+        }));
+        console.log(JSON.stringify({ query: text, vectorLane: vector !== null, note: note || undefined, hits: withMedia }, null, 1));
         return;
       }
       if (note) console.error(note);
@@ -91,6 +98,23 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
         const where = h.source === 'x' ? `https://x.com/i/status/${h.sourceId}` : `${h.source}:${h.sourceId}`;
         console.log(`${String(i + 1).padStart(2)}. ${h.author && h.source === 'x' ? `@${h.author} ` : ''}${h.text.replace(/\s+/g, ' ').slice(0, 140)}\n    ${where}`);
       }
+    }));
+
+  trove
+    .command('like')
+    .description('Like saves, components or design systems by URL (X post, registry item, site, or trove://apple-notes/<id>)')
+    .argument('<urls...>')
+    .option('--note <text>', 'why you like it, kept with the like')
+    .option('--unlike', 'take the like back')
+    .option('--json', 'JSON output')
+    .action(safe(async (urls: string[], options: { note?: string; unlike?: boolean; json?: boolean }) => {
+      const db = openTroveDb();
+      const results = urls.map((url) => setLike(db, url, options.unlike ? 'unlike' : 'like', options.note ?? null));
+      if (options.json) {
+        console.log(JSON.stringify(results, null, 1));
+        return;
+      }
+      for (const r of results) console.log(`${r.outcome.padEnd(12)} ${r.target?.label ?? r.url}`);
     }));
 
   trove
