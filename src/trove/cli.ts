@@ -165,7 +165,7 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
           progress: (done, total) => process.stderr.write(`\r${kind}: ${done}/${total}`),
         });
         process.stderr.write('\n');
-        console.log(`${kind}: judged ${r.judged}, suggested ${r.flagged}${r.failedBatches ? `, ${r.failedBatches} batches failed (run again to retry)` : ''}`);
+        console.log(`${kind}: judged ${r.judged}, suggested ${r.flagged}${r.failedBatches ? `, ${r.failedBatches} batches failed (run again to retry): ${r.firstError}` : ''}`);
       }
       console.log('Confirm or reject them on the review page: ft trove review');
     }));

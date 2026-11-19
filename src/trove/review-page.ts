@@ -68,6 +68,7 @@ export function reviewPage(token: string): string {
               <button class="kbg-button" data-variant="tertiary" data-value="" aria-pressed="true">All <span class="kbg-numeric kbg-custom-count" id="n-s-all"></span></button>
               <button class="kbg-button" data-variant="tertiary" data-value="stale" aria-pressed="false">Stale <span class="kbg-numeric kbg-custom-count" id="n-s-stale"></span></button>
               <button class="kbg-button" data-variant="tertiary" data-value="slop" aria-pressed="false">Slop <span class="kbg-numeric kbg-custom-count" id="n-s-slop"></span></button>
+              <button class="kbg-button" data-variant="tertiary" data-value="answered" aria-pressed="false">Answered <span class="kbg-numeric kbg-custom-count" id="n-s-answered"></span></button>
             </div></div>
           <div class="kbg-custom-control" data-for="cards"><span class="kbg-label" id="l-show">Show</span>
             <div class="kbg-custom-toggles" data-param="show" aria-labelledby="l-show">
@@ -106,7 +107,7 @@ export function reviewPage(token: string): string {
 </div>
 <script>
 const TOKEN = ${JSON.stringify(token)};
-const state = { type: 'suggested', skind: '', show: 'unreviewed', order: 'newest', offset: 0, total: 0 };
+const state = { type: 'suggested', skind: '', cursor: '', show: 'unreviewed', order: 'newest', offset: 0, total: 0 };
 const LABEL = { like: 'Like', stale: 'Stale', sloppy: 'Sloppy but useful' };
 const HEADING = { unreviewed: 'Not reviewed', liked: 'Liked', stale: 'Stale', sloppy: 'Sloppy but useful', all: 'All' };
 const $ = (id) => document.getElementById(id);
@@ -228,22 +229,35 @@ function suggestionCard(c) {
     el('a', { class: 'kbg-link kbg-caption', href: c.replacedBy.link, target: '_blank', rel: 'noopener', text: c.replacedBy.text || 'Newer post' }),
   ]));
   const text = el('div', { class: 'kbg-custom-text' }, kids);
-  const yes = el('button', { class: 'kbg-button', 'data-decision': 'confirm', text: 'Yes, ' + KIND[c.kind] });
-  const no = el('button', { class: 'kbg-button', 'data-variant': 'secondary', 'data-decision': 'reject', text: 'No, keep it' });
-  const actions = el('div', { class: 'kbg-custom-marks', role: 'group', 'aria-label': 'Decision' }, [yes, no]);
+  const actions = el('div', { class: 'kbg-custom-marks', role: 'group', 'aria-label': 'Decision' });
   const li = el('li', { class: 'kbg-custom-card', tabindex: '0', 'aria-label': 'Suggested ' + KIND[c.kind] + ': ' + (c.author ? '@' + c.author + ': ' : '') + c.text.slice(0, 80) }, [...(c.media.length ? [media] : []), text, actions]);
   li.dataset.link = c.link;
   li.dataset.suggestion = c.kind;
-  for (const b of [yes, no]) b.addEventListener('click', () => decide(li, c, b.dataset.decision, actions));
+  showActions(li, c, actions);
   return li;
+}
+
+function showActions(li, c, actions) {
+  if (c.status !== 'open') {
+    const change = el('button', { class: 'kbg-button', 'data-variant': 'tertiary', text: 'Change' });
+    change.addEventListener('click', () => { c.status = 'open'; showActions(li, c, actions); actions.querySelector('button')?.focus(); });
+    actions.replaceChildren(el('span', { class: 'kbg-meta', role: 'status', text: c.status === 'confirmed' ? 'Marked ' + KIND[c.kind] : 'Kept: not suggested again' }), change);
+    li.dataset.decided = '';
+    return;
+  }
+  delete li.dataset.decided;
+  const yes = el('button', { class: 'kbg-button', 'data-decision': 'confirm', text: 'Yes, ' + KIND[c.kind] });
+  const no = el('button', { class: 'kbg-button', 'data-variant': 'secondary', 'data-decision': 'reject', text: 'No, keep it' });
+  for (const b of [yes, no]) b.addEventListener('click', () => decide(li, c, b.dataset.decision, actions));
+  actions.replaceChildren(yes, no);
 }
 
 async function decide(li, c, decision, actions) {
   for (const b of actions.querySelectorAll('button')) b.disabled = true;
   try {
-    await api('/api/suggestion', { method: 'POST', body: JSON.stringify({ key: c.key, kind: c.kind, decision }) });
-    actions.replaceChildren(el('span', { class: 'kbg-meta', role: 'status', text: decision === 'confirm' ? 'Marked ' + KIND[c.kind] : 'Kept: not suggested again' }));
-    li.dataset.decided = '';
+    const r = await api('/api/suggestion', { method: 'POST', body: JSON.stringify({ key: c.key, kind: c.kind, decision }) });
+    c.status = r.status;
+    showActions(li, c, actions);
     $('error').hidden = true;
   } catch (e) {
     for (const b of actions.querySelectorAll('button')) b.disabled = false;
@@ -253,17 +267,20 @@ async function decide(li, c, decision, actions) {
 }
 
 async function fetchSuggestions(reset) {
-  if (reset) { state.offset = 0; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
+  if (reset) { state.offset = 0; state.cursor = ''; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
   $('more').hidden = true;
   try {
-    const r = await api('/api/suggestions?kind=' + state.skind + '&offset=' + state.offset + '&limit=40');
+    const answered = state.skind === 'answered';
+    const r = await api('/api/suggestions?status=' + (answered ? 'answered' : 'open') + '&kind=' + (answered ? '' : state.skind) + '&after=' + encodeURIComponent(state.cursor) + '&limit=40');
     $('n-s-all').textContent = (r.counts.stale + r.counts.slop).toLocaleString();
     $('n-s-stale').textContent = r.counts.stale.toLocaleString();
     $('n-s-slop').textContent = r.counts.slop.toLocaleString();
+    $('n-s-answered').textContent = r.counts.answered.toLocaleString();
     for (const c of r.cards) $('cards').append(suggestionCard(c));
     state.offset += r.cards.length;
-    $('heading-text').textContent = 'Suggested · ' + r.total.toLocaleString() + ' to answer';
-    $('empty').textContent = 'No open suggestions. Run ft trove suggest to make more.';
+    if (r.cards.length) state.cursor = r.cards[r.cards.length - 1].cursor;
+    $('heading-text').textContent = answered ? 'Answered · ' + r.total.toLocaleString() : 'Suggested · ' + r.total.toLocaleString() + ' to answer';
+    $('empty').textContent = answered ? 'Nothing answered yet.' : 'No open suggestions. Run ft trove suggest to make more.';
     $('empty').hidden = r.total > 0;
     $('more').hidden = state.offset >= r.total;
     $('error').hidden = true;
@@ -381,7 +398,10 @@ document.addEventListener('keydown', (e) => {
   if (key === 'o') window.open(cards[at].dataset.link, '_blank', 'noopener');
 });
 
-load(true);
+api('/api/suggestions?limit=1').then((r) => {
+  if (r.counts.stale + r.counts.slop === 0) document.querySelector('[data-param=type] [data-value=save]').click();
+  else load(true);
+}, () => load(true));
 </script>
 </body>
 </html>`;

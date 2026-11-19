@@ -6,7 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { type CardQuery, type Mark, mediaIndex, reviewCards, setMark } from './review.js';
 import { reviewPage } from './review-page.js';
 import { ensurePerson, HANDLE, rankPeople, recentPostsReader } from './people.js';
-import { decideSuggestion, openSuggestions } from './suggest.js';
+import { decideSuggestion, listSuggestions } from './suggest.js';
 
 // Binds to 127.0.0.1 only. Every request needs the per-run token and a loopback Host header,
 // so another site open in the browser cannot write marks (DNS rebinding, cross-site forms).
@@ -63,9 +63,10 @@ export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: stri
     }
     if (req.method === 'GET' && url.pathname === '/api/suggestions') {
       const kind = url.searchParams.get('kind');
-      return send(res, 200, openSuggestions(opts.db, media, {
+      return send(res, 200, listSuggestions(opts.db, media, {
+        status: url.searchParams.get('status') === 'answered' ? 'answered' : 'open',
         kind: kind === 'stale' || kind === 'slop' ? kind : undefined,
-        offset: Math.max(0, Number(url.searchParams.get('offset')) || 0),
+        after: url.searchParams.get('after') ?? undefined,
         limit: Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 40)),
       }));
     }

@@ -8,7 +8,7 @@ import { openTroveDb } from '../src/trove/db.js';
 import { markState, setMark } from '../src/trove/review.js';
 import { startReviewServer } from '../src/trove/review-server.js';
 import { ensurePerson } from '../src/trove/people.js';
-import { decideSuggestion, openSuggestions, runSuggestions, slopCandidates, staleCandidates } from '../src/trove/suggest.js';
+import { decideSuggestion, listSuggestions, runSuggestions, slopCandidates, staleCandidates } from '../src/trove/suggest.js';
 import type { Judge, RawFlag, SuggestionKind } from '../src/trove/suggest-judge.js';
 
 function setup(): DatabaseSync {
@@ -93,16 +93,35 @@ test('decide: confirm becomes a stale mark; reject is kept and the save is never
   const judge = fakeJudge((kind) => kind === 'slop' ? [{ id: 'bait', reason: 'hook' }] : [{ id: 'old', replacedBy: 'new', reason: 'v2' }]);
   await runSuggestions(db, 'slop', judge, { method: 'm' });
   await runSuggestions(db, 'stale', judge, { method: 'm' });
-  assert.deepEqual(openSuggestions(db, new Map(), { offset: 0, limit: 10 }).counts, { stale: 1, slop: 1 });
+  assert.deepEqual(listSuggestions(db, new Map(), { status: 'open', limit: 10 }).counts, { stale: 1, slop: 1, answered: 0 });
   decideSuggestion(db, 'x:old', 'stale', 'confirm');
   assert.equal(markState(db, { kind: 'item', key: 'x:old' }).stale, true);
   decideSuggestion(db, 'x:bait', 'slop', 'reject');
   const label = db.prepare("SELECT value FROM judgements WHERE target_key = 'x:bait' AND kind = 'label'").get() as { value: string };
   assert.equal(label.value, 'not-slop');
-  assert.equal(openSuggestions(db, new Map(), { offset: 0, limit: 10 }).total, 0);
+  assert.equal(listSuggestions(db, new Map(), { status: 'open', limit: 10 }).total, 0);
   db.prepare("DELETE FROM suggestion_checks").run();
   assert.ok(!slopCandidates(db, 'other').some((p) => p.id === 'bait'));
   assert.throws(() => decideSuggestion(db, 'x:new', 'stale', 'confirm'), /no stale suggestion/);
+});
+
+test('list: answering a card does not shift the next page; answered cards can be changed', async () => {
+  const db = world();
+  save(db, 'b2', 'hype', 'Mon Mar 09 08:00:00 +0000 2026', 'top 1% only');
+  save(db, 'b3', 'hype', 'Mon Mar 16 08:00:00 +0000 2026', 'you are not ready');
+  await runSuggestions(db, 'slop', fakeJudge(() => [{ id: 'bait', reason: 'a' }, { id: 'b2', reason: 'b' }, { id: 'b3', reason: 'c' }]), { method: 'm' });
+  const first = listSuggestions(db, new Map(), { status: 'open', limit: 2 });
+  assert.deepEqual(first.cards.map((c) => c.key), ['x:bait', 'x:b2']);
+  decideSuggestion(db, 'x:bait', 'slop', 'confirm');
+  const next = listSuggestions(db, new Map(), { status: 'open', after: first.cards[1].cursor, limit: 2 });
+  assert.deepEqual(next.cards.map((c) => c.key), ['x:b3']);
+  const answered = listSuggestions(db, new Map(), { status: 'answered', limit: 10 });
+  assert.deepEqual(answered.cards.map((c) => [c.key, c.status]), [['x:bait', 'confirmed']]);
+  assert.equal(answered.counts.answered, 1);
+  decideSuggestion(db, 'x:bait', 'slop', 'reject');
+  const labels = db.prepare("SELECT value FROM judgements WHERE target_key = 'x:bait' AND kind = 'label' ORDER BY id").all() as Array<{ value: string }>;
+  assert.deepEqual(labels.map((l) => l.value), ['slop', 'not-slop']);
+  assert.equal(listSuggestions(db, new Map(), { status: 'answered', limit: 10 }).cards[0].status, 'rejected');
 });
 
 test('server: lists open suggestions with the newer save, and records a decision', async () => {

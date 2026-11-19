@@ -104,7 +104,7 @@ export function validFlags(kind: SuggestionKind, batch: Array<Post | Candidate>,
   return [...out.values()];
 }
 
-export interface RunResult { judged: number; flagged: number; failedBatches: number }
+export interface RunResult { judged: number; flagged: number; failedBatches: number; firstError?: string }
 
 /** Judges the candidates in batches, a few at a time, and records each batch as soon as it returns. */
 export async function runSuggestions(db: DatabaseSync, kind: SuggestionKind, judge: Judge, opts: { method: string; limit?: number; parallel?: number; now?: () => Date; progress?: (done: number, total: number) => void }): Promise<RunResult> {
@@ -123,8 +123,9 @@ export async function runSuggestions(db: DatabaseSync, kind: SuggestionKind, jud
       let flags: RawFlag[];
       try {
         flags = validFlags(kind, batch, await judge(kind, formatBatch(kind, batch)));
-      } catch {
+      } catch (error) {
         result.failedBatches += 1;
+        result.firstError ??= (error as Error).message;
         continue;
       }
       const at = now().toISOString();
@@ -172,6 +173,7 @@ const readable = (text: string, article: string, max: number) => ((article || ''
 export interface SuggestionCard {
   key: string;
   kind: SuggestionKind;
+  status: 'open' | 'confirmed' | 'rejected';
   reason: string;
   author: string | null;
   text: string;
@@ -179,25 +181,32 @@ export interface SuggestionCard {
   date: string | null;
   media: ReturnType<typeof cardMedia>;
   replacedBy: { author: string | null; text: string; link: string; date: string | null } | null;
+  /** Where the next page starts. A cursor, not an offset: answering a card must not shift the pages after it. */
+  cursor: string;
 }
 
-/** Open suggestions, stale first and oldest save first, with what the review page needs to show them. */
-export function openSuggestions(db: DatabaseSync, media: Map<string, string[]>, q: { kind?: SuggestionKind; offset: number; limit: number }): { counts: Record<SuggestionKind, number>; total: number; cards: SuggestionCard[] } {
-  const rows = db.prepare(`SELECT s.target_key, s.kind, s.reason, s.replaced_by, i.author, i.text, i.article_text, i.posted_at
-    FROM suggestions s JOIN items i ON i.source = 'x' AND 'x:' || i.source_id = s.target_key WHERE s.status = 'open'`).all() as Array<{
-    target_key: string; kind: SuggestionKind; reason: string; replaced_by: string | null; author: string | null; text: string; article_text: string; posted_at: string | null;
+export interface SuggestionQuery { status: 'open' | 'answered'; kind?: SuggestionKind; after?: string; limit: number }
+
+/** Stale before slop, then the oldest save first. Answered shows what Mack decided, so he can change it. */
+export function listSuggestions(db: DatabaseSync, media: Map<string, string[]>, q: SuggestionQuery): { counts: { stale: number; slop: number; answered: number }; total: number; cards: SuggestionCard[] } {
+  const rows = db.prepare(`SELECT s.target_key, s.kind, s.status, s.reason, s.replaced_by, i.author, i.text, i.article_text, i.posted_at
+    FROM suggestions s JOIN items i ON i.source = 'x' AND 'x:' || i.source_id = s.target_key`).all() as Array<{
+    target_key: string; kind: SuggestionKind; status: SuggestionCard['status']; reason: string; replaced_by: string | null; author: string | null; text: string; article_text: string; posted_at: string | null;
   }>;
-  const counts = { stale: rows.filter((r) => r.kind === 'stale').length, slop: rows.filter((r) => r.kind === 'slop').length };
+  const open = rows.filter((r) => r.status === 'open');
+  const counts = { stale: open.filter((r) => r.kind === 'stale').length, slop: open.filter((r) => r.kind === 'slop').length, answered: rows.length - open.length };
   const other = db.prepare(`SELECT author, text, article_text, posted_at FROM items WHERE source = 'x' AND source_id = ?`);
-  const shown = rows.filter((r) => !q.kind || r.kind === q.kind)
-    .map((r) => ({ r, date: isoDate(r.posted_at) }))
-    .sort((a, b) => Number(a.r.kind === 'slop') - Number(b.r.kind === 'slop') || (a.date ?? '9').localeCompare(b.date ?? '9') || a.r.target_key.localeCompare(b.r.target_key));
-  const cards = shown.slice(q.offset, q.offset + q.limit).map(({ r, date }): SuggestionCard => {
+  const shown = rows.filter((r) => (q.status === 'open') === (r.status === 'open') && (!q.kind || r.kind === q.kind))
+    .map((r) => ({ r, date: isoDate(r.posted_at), cursor: `${r.kind === 'slop' ? 1 : 0}|${isoDate(r.posted_at) ?? '9'}|${r.target_key}` }))
+    .sort((a, b) => a.cursor.localeCompare(b.cursor));
+  const page = shown.filter((x) => !q.after || x.cursor > q.after).slice(0, q.limit);
+  const cards = page.map(({ r, date, cursor }): SuggestionCard => {
     const id = r.target_key.slice(2);
     const n = r.replaced_by ? other.get(r.replaced_by.slice(2)) as { author: string | null; text: string; article_text: string; posted_at: string | null } | undefined : undefined;
     return {
       key: r.target_key,
       kind: r.kind,
+      status: r.status,
       reason: r.reason,
       author: r.author,
       text: readable(r.text, r.article_text, 400),
@@ -205,6 +214,7 @@ export function openSuggestions(db: DatabaseSync, media: Map<string, string[]>, 
       date,
       media: cardMedia(media.get(id) ?? []),
       replacedBy: n && r.replaced_by ? { author: n.author, text: readable(n.text, n.article_text, 200), link: `https://x.com/i/status/${r.replaced_by.slice(2)}`, date: isoDate(n.posted_at) } : null,
+      cursor,
     };
   });
   return { counts, total: shown.length, cards };

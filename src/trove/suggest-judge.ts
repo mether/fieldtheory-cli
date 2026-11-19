@@ -31,10 +31,13 @@ const flagSchema = (kind: SuggestionKind) => ({
   required: ['flags'],
 });
 
-/** A judge that runs `claude -p` in bare mode with no tools, so a call carries only the prompt and the posts. */
+/**
+ * A judge that runs `claude -p` with no tools, MCP servers or settings, so a call carries only the prompt and the posts.
+ * Not --bare: bare mode skips the keychain, so it fails outside an agent session that has its own model credentials.
+ */
 export function claudeJudge(model: string): Judge {
   return (kind, input) => new Promise((resolve, reject) => {
-    const args = ['-p', '--bare', '--model', model, '--tools', '', '--no-session-persistence',
+    const args = ['-p', '--model', model, '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence',
       '--system-prompt', PROMPTS[kind], '--json-schema', JSON.stringify(flagSchema(kind)), '--output-format', 'json'];
     const child = spawn('claude', args, { stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
@@ -43,8 +46,9 @@ export function claudeJudge(model: string): Judge {
     child.on('error', reject);
     child.on('close', (code) => {
       try {
-        const events = JSON.parse(out) as Array<{ type?: string; is_error?: boolean; result?: string; structured_output?: { flags?: unknown } }>;
-        const result = events.find((e) => e.type === 'result');
+        type Event = { type?: string; is_error?: boolean; result?: string; structured_output?: { flags?: unknown } };
+        const parsed = JSON.parse(out) as Event | Event[];
+        const result = Array.isArray(parsed) ? parsed.find((e) => e.type === 'result') : parsed;
         if (!result || result.is_error) throw new Error(result?.result ?? 'no result');
         const so = result.structured_output ?? JSON.parse(result.result ?? '{}');
         resolve(Array.isArray(so.flags) ? (so.flags as RawFlag[]) : []);
