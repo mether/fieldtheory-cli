@@ -38,12 +38,12 @@ test('marks: each family toggles on its own, the latest wins, and a repeat write
   const { db, media } = setup();
   addSave(db, media, '1', 'Fri Apr 03 01:08:12 +0000 2026', ['1-1.jpg']);
   const t = { kind: 'item' as const, key: 'x:1' };
-  assert.deepEqual(setMark(db, t, 'stale', true), { like: false, stale: true, sloppy: false });
-  assert.deepEqual(setMark(db, t, 'sloppy', true), { like: false, stale: true, sloppy: true });
+  assert.deepEqual(setMark(db, t, 'stale', true), { like: false, stale: true, sloppy: false, trusted: false });
+  assert.deepEqual(setMark(db, t, 'sloppy', true), { like: false, stale: true, sloppy: true, trusted: false });
   setMark(db, t, 'sloppy', true);
   assert.equal(judgements(db), 2);
-  assert.deepEqual(setMark(db, t, 'stale', false), { like: false, stale: false, sloppy: true });
-  assert.deepEqual(markState(db, t), { like: false, stale: false, sloppy: true });
+  assert.deepEqual(setMark(db, t, 'stale', false), { like: false, stale: false, sloppy: true, trusted: false });
+  assert.deepEqual(markState(db, t), { like: false, stale: false, sloppy: true, trusted: false });
   assert.throws(() => setMark(db, { kind: 'item', key: 'x:999' }, 'like', true), /not in Trove/);
 });
 
@@ -88,7 +88,7 @@ test('server: refuses a wrong token, a foreign Host and paths outside the media 
     assert.equal((await fetch(`${base}/media/save/..%2Ftrove.db?t=tok`)).status, 404);
     assert.equal((await fetch(`${base}/media/save/1-1.jpg?t=tok`)).status, 200);
     const post = await fetch(`${base}/api/mark`, { method: 'POST', headers: { 'x-trove-token': 'tok' }, body: JSON.stringify({ kind: 'item', key: 'x:1', mark: 'like', on: true }) });
-    assert.deepEqual(await post.json(), { like: true, stale: false, sloppy: false });
+    assert.deepEqual(await post.json(), { like: true, stale: false, sloppy: false, trusted: false });
     assert.equal(markState(db, { kind: 'item', key: 'x:1' }).like, true);
     const bad = await fetch(`${base}/api/mark`, { method: 'POST', headers: { 'x-trove-token': 'tok' }, body: JSON.stringify({ kind: 'item', key: 'x:1', mark: 'delete', on: true }) });
     assert.equal(bad.status, 400);

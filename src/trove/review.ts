@@ -6,12 +6,13 @@ import { previewFile, shelfResources } from './previews.js';
 // Marks are append-only judgements by Mack; the latest one per target and family wins.
 // Stale and sloppy only record his view: they never hide a save or change search ranking.
 
-export type Mark = 'like' | 'stale' | 'sloppy';
+export type Mark = 'like' | 'stale' | 'sloppy' | 'trusted';
 
 const FAMILY: Record<Mark, { kind: 'verdict' | 'label'; on: string; off: string }> = {
   like: { kind: 'verdict', on: 'like', off: 'unlike' },
   stale: { kind: 'label', on: 'stale', off: 'not-stale' },
   sloppy: { kind: 'label', on: 'sloppy-useful', off: 'not-sloppy-useful' },
+  trusted: { kind: 'label', on: 'trusted-source', off: 'not-trusted-source' },
 };
 
 export interface Target { kind: 'item' | 'resource'; key: string }
@@ -34,7 +35,7 @@ const latest = (family: Mark) => `SELECT value FROM judgements WHERE target_kind
 
 export function markState(db: DatabaseSync, target: Target): MarkState {
   const on = (m: Mark) => (db.prepare(latest(m)).get(target.kind, target.key) as { value: string } | undefined)?.value === FAMILY[m].on;
-  return { like: on('like'), stale: on('stale'), sloppy: on('sloppy') };
+  return { like: on('like'), stale: on('stale'), sloppy: on('sloppy'), trusted: on('trusted') };
 }
 
 /** Sets one mark on or off. Setting the state it already has writes nothing. */
@@ -107,7 +108,7 @@ export function reviewCards(db: DatabaseSync, q: CardQuery, media: Map<string, s
   return { total: shown.length, counts, cards: shown.slice(q.offset, q.offset + q.limit) };
 }
 
-const NO_MARKS: MarkState = { like: false, stale: false, sloppy: false };
+const NO_MARKS: MarkState = { like: false, stale: false, sloppy: false, trusted: false };
 
 /** The latest mark of every family for every target, read in one pass in time order. */
 function allMarks(db: DatabaseSync): Map<string, MarkState> {

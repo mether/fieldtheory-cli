@@ -30,6 +30,10 @@ export function reviewPage(token: string): string {
   .kbg-custom-more { display: flex; justify-content: center; padding-block: var(--kbg-space-8); }
   .kbg-custom-count { color: var(--kbg-text-secondary); }
   [aria-pressed="true"] > .kbg-custom-count { color: inherit; }
+  .kbg-custom-posts { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--kbg-space-3); }
+  .kbg-custom-posts li { display: grid; gap: var(--kbg-space-1); border-top: 1px solid var(--kbg-border-subtle); padding-top: var(--kbg-space-2); }
+  .kbg-custom-posts a { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .kbg-custom-card[data-person] { align-self: start; }
   .kbg-custom-keys kbd { font-family: inherit; border: 1px solid var(--kbg-border-default); border-radius: var(--kbg-radius-small); padding: 0 var(--kbg-space-1); }
 </style>
 </head>
@@ -51,8 +55,9 @@ export function reviewPage(token: string): string {
             <div class="kbg-custom-toggles" data-param="type" aria-labelledby="l-type">
               <button class="kbg-button" data-variant="tertiary" data-value="save" aria-pressed="true">Saves</button>
               <button class="kbg-button" data-variant="tertiary" data-value="system" aria-pressed="false">Design systems</button>
+              <button class="kbg-button" data-variant="tertiary" data-value="person" aria-pressed="false">People</button>
             </div></div>
-          <div class="kbg-custom-control"><span class="kbg-label" id="l-show">Show</span>
+          <div class="kbg-custom-control" data-for="cards"><span class="kbg-label" id="l-show">Show</span>
             <div class="kbg-custom-toggles" data-param="show" aria-labelledby="l-show">
               <button class="kbg-button" data-variant="tertiary" data-value="unreviewed" aria-pressed="true">Not reviewed <span class="kbg-numeric kbg-custom-count" id="n-unreviewed"></span></button>
               <button class="kbg-button" data-variant="tertiary" data-value="liked" aria-pressed="false">Liked <span class="kbg-numeric kbg-custom-count" id="n-liked"></span></button>
@@ -60,7 +65,7 @@ export function reviewPage(token: string): string {
               <button class="kbg-button" data-variant="tertiary" data-value="sloppy" aria-pressed="false">Sloppy but useful <span class="kbg-numeric kbg-custom-count" id="n-sloppy"></span></button>
               <button class="kbg-button" data-variant="tertiary" data-value="all" aria-pressed="false">All <span class="kbg-numeric kbg-custom-count" id="n-all"></span></button>
             </div></div>
-          <div class="kbg-custom-control"><span class="kbg-label" id="l-order">Order</span>
+          <div class="kbg-custom-control" data-for="cards"><span class="kbg-label" id="l-order">Order</span>
             <div class="kbg-custom-toggles" data-param="order" aria-labelledby="l-order">
               <button class="kbg-button" data-variant="tertiary" data-value="newest" aria-pressed="true">Newest first</button>
               <button class="kbg-button" data-variant="tertiary" data-value="oldest" aria-pressed="false">Oldest first</button>
@@ -71,7 +76,7 @@ export function reviewPage(token: string): string {
               <button class="kbg-button" data-variant="tertiary" data-value="dark" aria-pressed="false">Dark</button>
             </div></div>
         </div>
-        <p class="kbg-caption kbg-custom-keys">Keys: <kbd>J</kbd> next, <kbd>K</kbd> back, <kbd>L</kbd> like, <kbd>S</kbd> stale, <kbd>U</kbd> sloppy but useful, <kbd>O</kbd> open.</p>
+        <p class="kbg-caption kbg-custom-keys">Keys: <kbd>J</kbd> next, <kbd>K</kbd> back, <span data-for="cards"><kbd>L</kbd> like, <kbd>S</kbd> stale, <kbd>U</kbd> sloppy but useful, </span><kbd>O</kbd> open.</p>
       </div>
     </section>
     <section class="kbg-section" aria-labelledby="cards-heading">
@@ -146,6 +151,50 @@ async function toggle(li, c, mark, button) {
   }
 }
 
+function personCard(p) {
+  const media = el('div', { class: 'kbg-custom-media', 'data-count': String(Math.max(p.media.length, 1)), style: '--n:' + Math.max(1, Math.min(p.media.length, 3)) });
+  for (const m of p.media) {
+    const file = m.video && m.poster ? m.poster : m.file;
+    if (/\\.(mp4|mov|webm)$/i.test(file)) continue;
+    media.append(el('img', { src: '/media/save/' + encodeURIComponent(file) + '?t=' + TOKEN, alt: 'From a save by @' + p.handle, loading: 'lazy' }));
+  }
+  const last = p.lastSaved ? new Date(p.lastSaved).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const posts = el('ul', { class: 'kbg-custom-posts', hidden: '' });
+  const text = el('div', { class: 'kbg-custom-text' }, [
+    el('a', { class: 'kbg-link', href: 'https://x.com/' + p.handle, target: '_blank', rel: 'noopener', text: '@' + p.handle }),
+    el('span', { class: 'kbg-meta', text: p.saves + ' saves · ' + p.liked + ' liked' + (last ? ' · newest ' + last : '') }),
+  ]);
+  const trust = el('button', { class: 'kbg-button', 'aria-pressed': String(p.trusted), text: 'Trusted source' });
+  trust.addEventListener('click', async () => {
+    trust.disabled = true;
+    try {
+      const s = await api('/api/mark', { method: 'POST', body: JSON.stringify({ kind: 'resource', key: p.handle, mark: 'trusted', on: trust.getAttribute('aria-pressed') !== 'true' }) });
+      trust.setAttribute('aria-pressed', String(s.trusted));
+      $('error').hidden = true;
+    } catch (e) { $('error').textContent = 'The mark was not saved: ' + e.message; $('error').hidden = false; }
+    finally { trust.disabled = false; }
+  });
+  const recent = el('button', { class: 'kbg-button', 'data-variant': 'tertiary', text: 'Recent posts' });
+  recent.addEventListener('click', async () => {
+    if (!posts.hidden) { posts.hidden = true; recent.textContent = 'Recent posts'; return; }
+    recent.disabled = true; recent.textContent = 'Reading X';
+    try {
+      const r = await api('/api/people/recent?handle=' + encodeURIComponent(p.handle));
+      posts.replaceChildren(...(r.posts.length ? r.posts.slice(0, 5).map((x) => el('li', {}, [
+        el('a', { class: 'kbg-link', href: x.url, target: '_blank', rel: 'noopener', text: x.text.slice(0, 140) || 'Post' }),
+        el('span', { class: 'kbg-meta', text: [x.date && new Date(x.date).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }), x.likes.toLocaleString() + ' likes'].filter(Boolean).join(' · ') }),
+      ])) : [el('li', { class: 'kbg-meta', text: 'No posts in the last 30 days.' })]));
+      posts.hidden = false; recent.textContent = 'Hide posts';
+      $('error').hidden = true;
+    } catch (e) { recent.textContent = 'Recent posts'; $('error').textContent = 'Could not read X: ' + e.message; $('error').hidden = false; }
+    finally { recent.disabled = false; }
+  });
+  const li = el('li', { class: 'kbg-custom-card', tabindex: '0', 'aria-label': '@' + p.handle }, [media, text, el('div', { class: 'kbg-custom-marks' }, [trust, recent]), posts]);
+  li.dataset.person = p.handle;
+  li.dataset.link = 'https://x.com/' + p.handle;
+  return li;
+}
+
 function query(offset, limit) {
   return '/api/cards?type=' + state.type + '&show=' + state.show + '&order=' + state.order + '&offset=' + offset + '&limit=' + limit;
 }
@@ -166,6 +215,8 @@ function load(reset) {
 }
 
 async function fetchCards(reset) {
+  for (const c of document.querySelectorAll('[data-for=cards]')) c.hidden = state.type === 'person';
+  if (state.type === 'person') return fetchPeople(reset);
   if (reset) { state.offset = 0; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
   $('more').hidden = true;
   try {
@@ -175,6 +226,24 @@ async function fetchCards(reset) {
     for (const c of r.cards) $('cards').append(card(c));
     state.offset += r.cards.length;
     $('heading-text').textContent = HEADING[state.show] + ' · ' + r.total.toLocaleString() + ' ' + (state.type === 'save' ? (r.total === 1 ? 'save' : 'saves') : (r.total === 1 ? 'design system' : 'design systems'));
+    $('empty').hidden = r.total > 0;
+    $('more').hidden = state.offset >= r.total;
+    $('error').hidden = true;
+  } catch (e) {
+    $('heading-text').textContent = 'Could not load';
+    $('error').textContent = 'Trove did not answer: ' + e.message + '. Run ft trove review again.';
+    $('error').hidden = false;
+  }
+}
+
+async function fetchPeople(reset) {
+  if (reset) { state.offset = 0; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
+  $('more').hidden = true;
+  try {
+    const r = await api('/api/people?offset=' + state.offset + '&limit=40');
+    for (const p of r.people) $('cards').append(personCard(p));
+    state.offset += r.people.length;
+    $('heading-text').textContent = 'People · ' + r.total.toLocaleString() + ' with 3 or more saves · ' + r.trusted + ' trusted';
     $('empty').hidden = r.total > 0;
     $('more').hidden = state.offset >= r.total;
     $('error').hidden = true;
@@ -218,7 +287,7 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   const mark = { l: 'like', s: 'stale', u: 'sloppy' }[key];
-  if (at < 0) return;
+  if (at < 0 || (mark && state.type === 'person')) return;
   if (mark) { cards[at].querySelector('[data-mark="' + mark + '"]').click(); e.preventDefault(); }
   if (key === 'o') window.open(cards[at].dataset.link, '_blank', 'noopener');
 });

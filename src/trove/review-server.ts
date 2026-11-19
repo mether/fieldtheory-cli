@@ -5,6 +5,7 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { type CardQuery, type Mark, mediaIndex, reviewCards, setMark } from './review.js';
 import { reviewPage } from './review-page.js';
+import { ensurePerson, HANDLE, rankPeople, recentPostsReader } from './people.js';
 
 // Binds to 127.0.0.1 only. Every request needs the per-run token and a loopback Host header,
 // so another site open in the browser cannot write marks (DNS rebinding, cross-site forms).
@@ -12,11 +13,12 @@ import { reviewPage } from './review-page.js';
 export interface ReviewServer { url: string; close: () => Promise<void> }
 
 const TYPES: Record<string, string> = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webp': 'image/webp' };
-const MARKS = new Set<Mark>(['like', 'stale', 'sloppy']);
+const MARKS = new Set<Mark>(['like', 'stale', 'sloppy', 'trusted']);
 
-export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: string; previewsDir: string; port?: number; token?: string }): Promise<ReviewServer> {
+export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: string; previewsDir: string; peopleCacheDir?: string; recentPosts?: ReturnType<typeof recentPostsReader>; port?: number; token?: string }): Promise<ReviewServer> {
   const token = opts.token ?? crypto.randomBytes(16).toString('hex');
   const media = mediaIndex(opts.mediaDir);
+  const recentPosts = opts.recentPosts ?? recentPostsReader(opts.peopleCacheDir ?? path.join(path.dirname(opts.previewsDir), 'people'));
   const server = http.createServer((req, res) => {
     try {
       handle(req, res);
@@ -46,6 +48,18 @@ export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: stri
       };
       return send(res, 200, reviewCards(opts.db, q, media, opts.previewsDir));
     }
+    if (req.method === 'GET' && url.pathname === '/api/people') {
+      const people = rankPeople(opts.db, media);
+      const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 40));
+      return send(res, 200, { total: people.length, trusted: people.filter((p) => p.trusted).length, people: people.slice(offset, offset + limit) });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/people/recent') {
+      const handle = url.searchParams.get('handle') ?? '';
+      if (!HANDLE.test(handle)) return send(res, 400, { error: 'expected ?handle=<X handle>' });
+      recentPosts(handle).then((r) => send(res, 200, r), (error: Error) => send(res, 502, { error: error.message }));
+      return;
+    }
     if (req.method === 'POST' && url.pathname === '/api/mark') {
       let body = '';
       req.on('data', (chunk) => { body += chunk; if (body.length > 4096) req.destroy(); });
@@ -55,7 +69,8 @@ export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: stri
           if ((input.kind !== 'item' && input.kind !== 'resource') || typeof input.key !== 'string' || !MARKS.has(input.mark as Mark) || typeof input.on !== 'boolean') {
             return send(res, 400, { error: 'expected {kind, key, mark, on}' });
           }
-          send(res, 200, setMark(opts.db, { kind: input.kind, key: input.key }, input.mark as Mark, input.on));
+          const key = input.mark === 'trusted' ? ensurePerson(opts.db, input.key) : input.key;
+          send(res, 200, setMark(opts.db, { kind: input.mark === 'trusted' ? 'resource' : input.kind, key }, input.mark as Mark, input.on));
         } catch (error) {
           send(res, 400, { error: (error as Error).message });
         }
