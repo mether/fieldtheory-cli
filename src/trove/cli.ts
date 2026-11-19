@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Command } from 'commander';
-import { bookmarkMediaDir, twitterBookmarksCachePath } from '../paths.js';
+import { bookmarkMediaDir, twitterBookmarksCachePath, twitterBookmarksIndexPath } from '../paths.js';
 import { openTroveDb, troveDbPath } from './db.js';
 import { readFtSaves } from './ft-source.js';
 import { fetchArticles, readArticleWithXs } from './articles.js';
@@ -13,6 +13,9 @@ import { NOTE_URL, setLike } from './likes.js';
 import { logMiss, missesPath } from './misses.js';
 import { searchItems } from './search.js';
 import { startReviewServer } from './review-server.js';
+import { ftLabels, localWeek, weekDigest } from './digest.js';
+import { digestPage } from './digest-page.js';
+import { mediaIndex } from './review.js';
 import { importSaves } from './import.js';
 import { importCurateLabels, readCurateDecisions } from './mack-taste.js';
 import { readAppleNotes } from './notes-source.js';
@@ -136,6 +139,24 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
       console.log(`Review page: ${server.url}\nPress Ctrl+C to stop.`);
       if (options.open) spawn('open', [server.url], { stdio: 'ignore', detached: true }).unref();
       await new Promise<void>((resolve) => process.once('SIGINT', () => void server.close().then(resolve)));
+    }));
+
+  trove
+    .command('digest')
+    .description('Write a page of what you saved this week (or --week last) and open it')
+    .option('--week <which>', 'this or last', 'this')
+    .option('--no-open', 'print the file path instead of opening it')
+    .action(safe(async (options: { week: string; open: boolean }) => {
+      if (options.week !== 'this' && options.week !== 'last') throw new Error('--week must be this or last');
+      const week = localWeek(new Date(), options.week === 'last' ? 1 : 0);
+      const digest = weekDigest(openTroveDb(), week, ftLabels(twitterBookmarksIndexPath()), mediaIndex(bookmarkMediaDir()));
+      const dir = path.join(path.dirname(troveDbPath()), 'digests');
+      fs.mkdirSync(dir, { recursive: true });
+      const stamp = `${week.start.getFullYear()}-${String(week.start.getMonth() + 1).padStart(2, '0')}-${String(week.start.getDate()).padStart(2, '0')}`;
+      const file = path.join(dir, `week-${stamp}.html`);
+      fs.writeFileSync(file, digestPage(digest, bookmarkMediaDir()));
+      console.log(`${digest.saves} saves, ${digest.notes} notes, coverage ${digest.coverage}\n${file}`);
+      if (options.open) spawn('open', [file], { stdio: 'ignore', detached: true }).unref();
     }));
 
   trove

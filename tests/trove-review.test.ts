@@ -96,3 +96,25 @@ test('server: refuses a wrong token, a foreign Host and paths outside the media 
     await server.close();
   }
 });
+
+test('server: people list, a Trusted mark by handle, and recent posts through the reader', async () => {
+  const { db, media, previews } = setup();
+  for (const id of ['1', '2', '3']) addSave(db, media, id, 'Fri Apr 03 01:08:12 +0000 2026', []);
+  const asked: string[] = [];
+  const recentPosts = async (handle: string) => { asked.push(handle); return { posts: [], cached: false, fetchedAt: 'now' }; };
+  const server = await startReviewServer({ db, mediaDir: media, previewsDir: previews, token: 'tok', recentPosts });
+  const get = (p: string) => fetch(`${server.url.split('?')[0].replace(/\/$/, '')}${p}`, { headers: { 'x-trove-token': 'tok' } });
+  try {
+    const people = await (await get('/api/people')).json() as { total: number; people: Array<{ handle: string; trusted: boolean }> };
+    assert.deepEqual(people.people.map((p) => [p.handle, p.trusted]), [['maker', false]]);
+    const mark = (key: string) => fetch(`${server.url.split('?')[0].replace(/\/$/, '')}/api/mark`, { method: 'POST', headers: { 'x-trove-token': 'tok' }, body: JSON.stringify({ kind: 'resource', key, mark: 'trusted', on: true }) });
+    assert.equal((await mark('maker')).status, 200);
+    assert.equal((await mark('stranger')).status, 400);
+    assert.equal((await (await get('/api/people')).json() as { trusted: number }).trusted, 1);
+    assert.equal((await get('/api/people/recent?handle=maker')).status, 200);
+    assert.equal((await get('/api/people/recent?handle=..%2Fx')).status, 400);
+    assert.deepEqual(asked, ['maker']);
+  } finally {
+    await server.close();
+  }
+});
