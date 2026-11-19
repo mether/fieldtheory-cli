@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { findComponents } from './find.js';
 import { NOTE_URL, setLike } from './likes.js';
 import { logMiss, missesPath } from './misses.js';
 import { searchItems } from './search.js';
+import { startReviewServer } from './review-server.js';
 import { importSaves } from './import.js';
 import { importCurateLabels, readCurateDecisions } from './mack-taste.js';
 import { readAppleNotes } from './notes-source.js';
@@ -116,6 +118,24 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
         return;
       }
       for (const r of results) console.log(`${r.outcome.padEnd(12)} ${r.target?.label ?? r.url}`);
+    }));
+
+  trove
+    .command('review')
+    .description('Open a local page to mark saves and design systems: Like, Stale, or Sloppy but useful')
+    .option('--port <n>', 'port on 127.0.0.1 (default: any free port)')
+    .option('--no-open', 'print the address instead of opening the browser')
+    .action(safe(async (options: { port?: string; open: boolean }) => {
+      const db = openTroveDb();
+      const server = await startReviewServer({
+        db,
+        mediaDir: bookmarkMediaDir(),
+        previewsDir: path.join(path.dirname(troveDbPath()), 'previews'),
+        port: options.port ? Number(options.port) : undefined,
+      });
+      console.log(`Review page: ${server.url}\nPress Ctrl+C to stop.`);
+      if (options.open) spawn('open', [server.url], { stdio: 'ignore', detached: true }).unref();
+      await new Promise<void>((resolve) => process.once('SIGINT', () => void server.close().then(resolve)));
     }));
 
   trove

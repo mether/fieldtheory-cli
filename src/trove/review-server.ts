@@ -1,0 +1,91 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { type CardQuery, type Mark, mediaIndex, reviewCards, setMark } from './review.js';
+import { reviewPage } from './review-page.js';
+
+// Binds to 127.0.0.1 only. Every request needs the per-run token and a loopback Host header,
+// so another site open in the browser cannot write marks (DNS rebinding, cross-site forms).
+
+export interface ReviewServer { url: string; close: () => Promise<void> }
+
+const TYPES: Record<string, string> = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.mp4': 'video/mp4', '.webp': 'image/webp' };
+const MARKS = new Set<Mark>(['like', 'stale', 'sloppy']);
+
+export async function startReviewServer(opts: { db: DatabaseSync; mediaDir: string; previewsDir: string; port?: number; token?: string }): Promise<ReviewServer> {
+  const token = opts.token ?? crypto.randomBytes(16).toString('hex');
+  const media = mediaIndex(opts.mediaDir);
+  const server = http.createServer((req, res) => {
+    try {
+      handle(req, res);
+    } catch (error) {
+      send(res, 500, { error: (error as Error).message });
+    }
+  });
+
+  function handle(req: http.IncomingMessage, res: http.ServerResponse): void {
+    const port = (server.address() as { port: number }).port;
+    if (req.headers.host !== `127.0.0.1:${port}` && req.headers.host !== `localhost:${port}`) return send(res, 403, { error: 'wrong host' });
+    const url = new URL(req.url ?? '/', `http://127.0.0.1:${port}`);
+    const presented = url.searchParams.get('t') ?? req.headers['x-trove-token'];
+    if (presented !== token) return send(res, 403, { error: 'missing or wrong token' });
+
+    if (req.method === 'GET' && url.pathname === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      return void res.end(reviewPage(token));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cards') {
+      const q: CardQuery = {
+        type: url.searchParams.get('type') === 'system' ? 'system' : 'save',
+        show: (['unreviewed', 'liked', 'stale', 'sloppy', 'all'].includes(url.searchParams.get('show') ?? '') ? url.searchParams.get('show') : 'unreviewed') as CardQuery['show'],
+        order: url.searchParams.get('order') === 'oldest' ? 'oldest' : 'newest',
+        offset: Math.max(0, Number(url.searchParams.get('offset')) || 0),
+        limit: Math.min(100, Math.max(1, Number(url.searchParams.get('limit')) || 40)),
+      };
+      return send(res, 200, reviewCards(opts.db, q, media, opts.previewsDir));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/mark') {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; if (body.length > 4096) req.destroy(); });
+      req.on('end', () => {
+        try {
+          const input = JSON.parse(body) as { kind?: string; key?: string; mark?: string; on?: boolean };
+          if ((input.kind !== 'item' && input.kind !== 'resource') || typeof input.key !== 'string' || !MARKS.has(input.mark as Mark) || typeof input.on !== 'boolean') {
+            return send(res, 400, { error: 'expected {kind, key, mark, on}' });
+          }
+          send(res, 200, setMark(opts.db, { kind: input.kind, key: input.key }, input.mark as Mark, input.on));
+        } catch (error) {
+          send(res, 400, { error: (error as Error).message });
+        }
+      });
+      return;
+    }
+    const file = /^\/media\/(save|system)\/([^/]+)$/.exec(url.pathname);
+    if (req.method === 'GET' && file) {
+      const name = decodeURIComponent(file[2]);
+      const dir = file[1] === 'save' ? opts.mediaDir : opts.previewsDir;
+      const full = path.join(dir, path.basename(name));
+      if (path.basename(name) !== name || !fs.existsSync(full)) return send(res, 404, { error: 'no such file' });
+      res.writeHead(200, { 'content-type': TYPES[path.extname(full).toLowerCase()] ?? 'application/octet-stream', 'content-length': fs.statSync(full).size, 'cache-control': 'private, max-age=3600' });
+      return void fs.createReadStream(full).pipe(res);
+    }
+    send(res, 404, { error: 'not found' });
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(opts.port ?? 0, '127.0.0.1', () => resolve());
+  });
+  const { port } = server.address() as { port: number };
+  return {
+    url: `http://127.0.0.1:${port}/?t=${token}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+function send(res: http.ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
