@@ -1,5 +1,6 @@
 // The review page: one HTML document on the Kasada brand stylesheet, with its script inline.
 // Cards come from /api/cards; each mark button posts to /api/mark and shows the stored state.
+// Suggested is the first view: model suggestions from /api/suggestions, each confirmed or rejected by Mack.
 
 export function reviewPage(token: string): string {
   return `<!doctype html>
@@ -34,6 +35,10 @@ export function reviewPage(token: string): string {
   .kbg-custom-posts li { display: grid; gap: var(--kbg-space-1); border-top: 1px solid var(--kbg-border-subtle); padding-top: var(--kbg-space-2); }
   .kbg-custom-posts a { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   .kbg-custom-card[data-person] { align-self: start; }
+  .kbg-custom-replaced { display: grid; gap: var(--kbg-space-1); border-top: 1px solid var(--kbg-border-subtle); padding-top: var(--kbg-space-2); }
+  .kbg-custom-replaced a { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .kbg-custom-card[data-decided] { opacity: 0.6; }
+  .kbg-custom-card[data-suggestion]:not(:has(.kbg-custom-media)) { grid-template-rows: 1fr auto; }
   .kbg-custom-keys kbd { font-family: inherit; border: 1px solid var(--kbg-border-default); border-radius: var(--kbg-radius-small); padding: 0 var(--kbg-space-1); }
 </style>
 </head>
@@ -48,14 +53,21 @@ export function reviewPage(token: string): string {
       <div class="kbg-stack" data-gap="6">
         <div class="kbg-stack" data-gap="2">
           <h1 class="kbg-title">Review your saves</h1>
-          <p class="kbg-lede">Stale and Sloppy only record your view. They never hide a save.</p>
+          <p class="kbg-lede">Marks and suggestions only record your view. They never hide a save.</p>
         </div>
         <div class="kbg-custom-controls" role="group" aria-label="Filters">
           <div class="kbg-custom-control"><span class="kbg-label" id="l-type">Kind</span>
             <div class="kbg-custom-toggles" data-param="type" aria-labelledby="l-type">
-              <button class="kbg-button" data-variant="tertiary" data-value="save" aria-pressed="true">Saves</button>
+              <button class="kbg-button" data-variant="tertiary" data-value="suggested" aria-pressed="true">Suggested</button>
+              <button class="kbg-button" data-variant="tertiary" data-value="save" aria-pressed="false">Saves</button>
               <button class="kbg-button" data-variant="tertiary" data-value="system" aria-pressed="false">Design systems</button>
               <button class="kbg-button" data-variant="tertiary" data-value="person" aria-pressed="false">People</button>
+            </div></div>
+          <div class="kbg-custom-control" data-for="suggested"><span class="kbg-label" id="l-skind">Suggestion</span>
+            <div class="kbg-custom-toggles" data-param="skind" aria-labelledby="l-skind">
+              <button class="kbg-button" data-variant="tertiary" data-value="" aria-pressed="true">All <span class="kbg-numeric kbg-custom-count" id="n-s-all"></span></button>
+              <button class="kbg-button" data-variant="tertiary" data-value="stale" aria-pressed="false">Stale <span class="kbg-numeric kbg-custom-count" id="n-s-stale"></span></button>
+              <button class="kbg-button" data-variant="tertiary" data-value="slop" aria-pressed="false">Slop <span class="kbg-numeric kbg-custom-count" id="n-s-slop"></span></button>
             </div></div>
           <div class="kbg-custom-control" data-for="cards"><span class="kbg-label" id="l-show">Show</span>
             <div class="kbg-custom-toggles" data-param="show" aria-labelledby="l-show">
@@ -76,7 +88,7 @@ export function reviewPage(token: string): string {
               <button class="kbg-button" data-variant="tertiary" data-value="dark" aria-pressed="false">Dark</button>
             </div></div>
         </div>
-        <p class="kbg-caption kbg-custom-keys">Keys: <kbd>J</kbd> next, <kbd>K</kbd> back, <span data-for="cards"><kbd>L</kbd> like, <kbd>S</kbd> stale, <kbd>U</kbd> sloppy but useful, </span><kbd>O</kbd> open.</p>
+        <p class="kbg-caption kbg-custom-keys">Keys: <kbd>J</kbd> next, <kbd>K</kbd> back, <span data-for="suggested"><kbd>Y</kbd> yes, <kbd>N</kbd> no, keep it, </span><span data-for="cards"><kbd>L</kbd> like, <kbd>S</kbd> stale, <kbd>U</kbd> sloppy but useful, </span><kbd>O</kbd> open.</p>
       </div>
     </section>
     <section class="kbg-section" aria-labelledby="cards-heading">
@@ -94,7 +106,7 @@ export function reviewPage(token: string): string {
 </div>
 <script>
 const TOKEN = ${JSON.stringify(token)};
-const state = { type: 'save', show: 'unreviewed', order: 'newest', offset: 0, total: 0 };
+const state = { type: 'suggested', skind: '', show: 'unreviewed', order: 'newest', offset: 0, total: 0 };
 const LABEL = { like: 'Like', stale: 'Stale', sloppy: 'Sloppy but useful' };
 const HEADING = { unreviewed: 'Not reviewed', liked: 'Liked', stale: 'Stale', sloppy: 'Sloppy but useful', all: 'All' };
 const $ = (id) => document.getElementById(id);
@@ -195,6 +207,73 @@ function personCard(p) {
   return li;
 }
 
+const KIND = { stale: 'stale', slop: 'slop' };
+function suggestionCard(c) {
+  const media = el('div', { class: 'kbg-custom-media', 'data-count': String(c.media.length), style: '--n:' + Math.min(c.media.length, 2) });
+  for (const m of c.media.slice(0, 2)) {
+    const file = m.video && m.poster ? m.poster : m.file;
+    if (/\\.(mp4|mov|webm)$/i.test(file)) continue;
+    media.append(el('img', { src: '/media/save/' + encodeURIComponent(file) + '?t=' + TOKEN, alt: 'Image from the save', loading: 'lazy' }));
+  }
+  const date = (d) => d ? new Date(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const kids = [
+    el('span', { class: 'kbg-label', text: 'Suggested: ' + KIND[c.kind] }),
+    el('a', { class: 'kbg-link', href: c.link, target: '_blank', rel: 'noopener', text: c.author ? '@' + c.author : 'Post' }),
+    el('span', { class: 'kbg-meta', text: date(c.date) }),
+    el('p', { class: 'kbg-caption', text: c.text || '(no text)' }),
+    el('p', { class: 'kbg-caption' }, [el('strong', { text: 'Why: ' }), c.reason]),
+  ];
+  if (c.replacedBy) kids.push(el('div', { class: 'kbg-custom-replaced' }, [
+    el('span', { class: 'kbg-meta', text: 'Replaced by' + (c.replacedBy.author ? ' @' + c.replacedBy.author : '') + (c.replacedBy.date ? ' · ' + date(c.replacedBy.date) : '') }),
+    el('a', { class: 'kbg-link kbg-caption', href: c.replacedBy.link, target: '_blank', rel: 'noopener', text: c.replacedBy.text || 'Newer post' }),
+  ]));
+  const text = el('div', { class: 'kbg-custom-text' }, kids);
+  const yes = el('button', { class: 'kbg-button', 'data-decision': 'confirm', text: 'Yes, ' + KIND[c.kind] });
+  const no = el('button', { class: 'kbg-button', 'data-variant': 'secondary', 'data-decision': 'reject', text: 'No, keep it' });
+  const actions = el('div', { class: 'kbg-custom-marks', role: 'group', 'aria-label': 'Decision' }, [yes, no]);
+  const li = el('li', { class: 'kbg-custom-card', tabindex: '0', 'aria-label': 'Suggested ' + KIND[c.kind] + ': ' + (c.author ? '@' + c.author + ': ' : '') + c.text.slice(0, 80) }, [...(c.media.length ? [media] : []), text, actions]);
+  li.dataset.link = c.link;
+  li.dataset.suggestion = c.kind;
+  for (const b of [yes, no]) b.addEventListener('click', () => decide(li, c, b.dataset.decision, actions));
+  return li;
+}
+
+async function decide(li, c, decision, actions) {
+  for (const b of actions.querySelectorAll('button')) b.disabled = true;
+  try {
+    await api('/api/suggestion', { method: 'POST', body: JSON.stringify({ key: c.key, kind: c.kind, decision }) });
+    actions.replaceChildren(el('span', { class: 'kbg-meta', role: 'status', text: decision === 'confirm' ? 'Marked ' + KIND[c.kind] : 'Kept: not suggested again' }));
+    li.dataset.decided = '';
+    $('error').hidden = true;
+  } catch (e) {
+    for (const b of actions.querySelectorAll('button')) b.disabled = false;
+    $('error').textContent = 'Your answer was not saved: ' + e.message;
+    $('error').hidden = false;
+  }
+}
+
+async function fetchSuggestions(reset) {
+  if (reset) { state.offset = 0; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
+  $('more').hidden = true;
+  try {
+    const r = await api('/api/suggestions?kind=' + state.skind + '&offset=' + state.offset + '&limit=40');
+    $('n-s-all').textContent = (r.counts.stale + r.counts.slop).toLocaleString();
+    $('n-s-stale').textContent = r.counts.stale.toLocaleString();
+    $('n-s-slop').textContent = r.counts.slop.toLocaleString();
+    for (const c of r.cards) $('cards').append(suggestionCard(c));
+    state.offset += r.cards.length;
+    $('heading-text').textContent = 'Suggested · ' + r.total.toLocaleString() + ' to answer';
+    $('empty').textContent = 'No open suggestions. Run ft trove suggest to make more.';
+    $('empty').hidden = r.total > 0;
+    $('more').hidden = state.offset >= r.total;
+    $('error').hidden = true;
+  } catch (e) {
+    $('heading-text').textContent = 'Could not load';
+    $('error').textContent = 'Trove did not answer: ' + e.message + '. Run ft trove review again.';
+    $('error').hidden = false;
+  }
+}
+
 function query(offset, limit) {
   return '/api/cards?type=' + state.type + '&show=' + state.show + '&order=' + state.order + '&offset=' + offset + '&limit=' + limit;
 }
@@ -215,8 +294,11 @@ function load(reset) {
 }
 
 async function fetchCards(reset) {
-  for (const c of document.querySelectorAll('[data-for=cards]')) c.hidden = state.type === 'person';
+  const view = state.type === 'person' || state.type === 'suggested' ? state.type : 'cards';
+  for (const c of document.querySelectorAll('[data-for]')) c.hidden = c.dataset.for !== view;
+  $('empty').textContent = 'Nothing here. Pick another filter.';
   if (state.type === 'person') return fetchPeople(reset);
+  if (state.type === 'suggested') return fetchSuggestions(reset);
   if (reset) { state.offset = 0; $('cards').replaceChildren(); $('heading-text').textContent = 'Loading'; }
   $('more').hidden = true;
   try {
@@ -284,6 +366,13 @@ document.addEventListener('keydown', (e) => {
     next?.scrollIntoView({ block: 'nearest' });
     if (key === 'j' && at >= cards.length - 3 && !$('more').hidden) load(false);
     e.preventDefault();
+    return;
+  }
+  if (state.type === 'suggested') {
+    const decision = { y: 'confirm', n: 'reject' }[key];
+    const b = at >= 0 && decision && cards[at].querySelector('[data-decision="' + decision + '"]');
+    if (b && !b.disabled) { b.click(); e.preventDefault(); const next = cards[at + 1]; next?.focus(); next?.scrollIntoView({ block: 'nearest' }); }
+    if (key === 'o' && at >= 0) window.open(cards[at].dataset.link, '_blank', 'noopener');
     return;
   }
   const mark = { l: 'like', s: 'stale', u: 'sloppy' }[key];

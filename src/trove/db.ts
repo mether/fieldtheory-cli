@@ -140,6 +140,32 @@ const MIGRATIONS: string[] = [
     vector BLOB NOT NULL
   );
   `,
+  // 4: suggested flags. A model suggests; only Mack's decision becomes a judgement. One row per save
+  // and kind, so a rejected suggestion is never made again. suggestion_checks records every save a
+  // method has judged, flagged or not, so each run sends only saves it has not seen. For stale, the
+  // basis is the newer saves it was shown: when a closer newer save arrives, the old save is judged again.
+  `
+  CREATE TABLE suggestions (
+    id INTEGER PRIMARY KEY,
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('stale', 'slop')),
+    reason TEXT NOT NULL,
+    replaced_by TEXT,
+    method TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'confirmed', 'rejected')),
+    created_at TEXT NOT NULL,
+    decided_at TEXT,
+    UNIQUE (target_key, kind)
+  );
+  CREATE TABLE suggestion_checks (
+    target_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    method TEXT NOT NULL,
+    basis TEXT NOT NULL DEFAULT '',
+    checked_at TEXT NOT NULL,
+    PRIMARY KEY (target_key, kind, method, basis)
+  );
+  `,
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.length;

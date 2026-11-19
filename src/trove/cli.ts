@@ -13,6 +13,8 @@ import { NOTE_URL, setLike } from './likes.js';
 import { logMiss, missesPath } from './misses.js';
 import { searchItems } from './search.js';
 import { startReviewServer } from './review-server.js';
+import { runSuggestions } from './suggest.js';
+import { claudeJudge } from './suggest-judge.js';
 import { buildSnapshot, ftMeta, localWeek, type Snapshot } from './digest.js';
 import { digestView } from './digest-view.js';
 import { parseWords } from './digest-words.js';
@@ -141,6 +143,31 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
       console.log(`Review page: ${server.url}\nPress Ctrl+C to stop.`);
       if (options.open) spawn('open', [server.url], { stdio: 'ignore', detached: true }).unref();
       await new Promise<void>((resolve) => process.once('SIGINT', () => void server.close().then(resolve)));
+    }));
+
+  trove
+    .command('suggest')
+    .description('Suggest stale and slop flags on X saves for you to confirm on the review page; sends post text to a model')
+    .option('--kind <kind>', 'slop, stale or both', 'both')
+    .option('--model <model>', 'Claude model for claude -p', 'haiku')
+    .option('--limit <n>', 'judge at most this many saves per kind')
+    .option('--parallel <n>', 'batches at once', '4')
+    .action(safe(async (options: { kind: string; model: string; limit?: string; parallel: string }) => {
+      if (!['slop', 'stale', 'both'].includes(options.kind)) throw new Error('--kind must be slop, stale or both');
+      if (!/^[a-z0-9.-]+$/.test(options.model)) throw new Error('--model must be a model name such as haiku');
+      const db = openTroveDb();
+      const judge = claudeJudge(options.model);
+      for (const kind of options.kind === 'both' ? (['stale', 'slop'] as const) : [options.kind as 'slop' | 'stale']) {
+        const r = await runSuggestions(db, kind, judge, {
+          method: `${options.model}/v1`,
+          limit: options.limit ? Number(options.limit) : undefined,
+          parallel: Math.max(1, Math.min(8, Number(options.parallel) || 4)),
+          progress: (done, total) => process.stderr.write(`\r${kind}: ${done}/${total}`),
+        });
+        process.stderr.write('\n');
+        console.log(`${kind}: judged ${r.judged}, suggested ${r.flagged}${r.failedBatches ? `, ${r.failedBatches} batches failed (run again to retry)` : ''}`);
+      }
+      console.log('Confirm or reject them on the review page: ft trove review');
     }));
 
   trove
