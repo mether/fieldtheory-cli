@@ -13,7 +13,9 @@ import { NOTE_URL, setLike } from './likes.js';
 import { logMiss, missesPath } from './misses.js';
 import { searchItems } from './search.js';
 import { startReviewServer } from './review-server.js';
-import { ftLabels, localWeek, weekDigest } from './digest.js';
+import { buildSnapshot, ftMeta, localWeek, type Snapshot } from './digest.js';
+import { digestView } from './digest-view.js';
+import { parseWords } from './digest-words.js';
 import { digestPage } from './digest-page.js';
 import { mediaIndex } from './review.js';
 import { importSaves } from './import.js';
@@ -143,20 +145,30 @@ export function registerTroveCommands(program: Command, safe: SafeAction): void 
 
   trove
     .command('digest')
-    .description('Write a page of what you saved this week (or --week last) and open it')
+    .description('Weekly digest, in two steps: write the week\'s data for an agent, then --write its words as a page')
     .option('--week <which>', 'this or last', 'this')
+    .option('--write <words>', 'render the page from an agent\'s words JSON and the saved data for its week')
     .option('--no-open', 'print the file path instead of opening it')
-    .action(safe(async (options: { week: string; open: boolean }) => {
-      if (options.week !== 'this' && options.week !== 'last') throw new Error('--week must be this or last');
-      const week = localWeek(new Date(), options.week === 'last' ? 1 : 0);
-      const digest = weekDigest(openTroveDb(), week, ftLabels(twitterBookmarksIndexPath()), mediaIndex(bookmarkMediaDir()));
+    .action(safe(async (options: { week: string; write?: string; open: boolean }) => {
       const dir = path.join(path.dirname(troveDbPath()), 'digests');
-      fs.mkdirSync(dir, { recursive: true });
-      const stamp = `${week.start.getFullYear()}-${String(week.start.getMonth() + 1).padStart(2, '0')}-${String(week.start.getDate()).padStart(2, '0')}`;
-      const file = path.join(dir, `week-${stamp}.html`);
-      fs.writeFileSync(file, digestPage(digest, bookmarkMediaDir()));
-      console.log(`${digest.saves} saves, ${digest.notes} notes, coverage ${digest.coverage}\n${file}`);
-      if (options.open) spawn('open', [file], { stdio: 'ignore', detached: true }).unref();
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (options.write) {
+        const raw = JSON.parse(fs.readFileSync(options.write, 'utf8')) as { week?: unknown };
+        const snapFile = path.join(dir, `week-${String(raw.week)}.json`);
+        if (!fs.existsSync(snapFile)) throw new Error(`no data for week ${String(raw.week)}: run ft trove digest first`);
+        const snap = JSON.parse(fs.readFileSync(snapFile, 'utf8')) as Snapshot;
+        const file = path.join(dir, `week-${snap.week.monday}.html`);
+        fs.writeFileSync(file, digestPage(digestView(snap, parseWords(raw, snap)), bookmarkMediaDir()), { mode: 0o600 });
+        console.log(file);
+        if (options.open) spawn('open', [file], { stdio: 'ignore', detached: true }).unref();
+        return;
+      }
+      if (options.week !== 'this' && options.week !== 'last') throw new Error('--week must be this or last');
+      const snap = buildSnapshot(openTroveDb(), localWeek(new Date(), options.week === 'last' ? 1 : 0), mediaIndex(bookmarkMediaDir()), ftMeta(twitterBookmarksIndexPath()));
+      const file = path.join(dir, `week-${snap.week.monday}.json`);
+      fs.writeFileSync(file, JSON.stringify(snap, null, 1), { mode: 0o600 });
+      console.log(`${snap.saves.length} saves in ${snap.groups.length} groups, ${snap.notes} notes, coverage ${snap.coverage}\n${file}`);
+      console.log('Next: an agent writes the words (see the trove skill), then: ft trove digest --write <words.json>');
     }));
 
   trove

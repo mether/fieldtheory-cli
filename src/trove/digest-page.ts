@@ -1,72 +1,116 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import type { Digest, Pick, Topic } from './digest.js';
+import type { SnapSave } from './digest.js';
+import type { DigestView } from './digest-view.js';
+import { dayChart, esc, mapList, mapSvg, snippet } from './digest-svg.js';
 
 // A static page opened from disk: pictures load straight from ft's media folder by file URL.
+// Agent words are escaped like any other text; only the snapshot supplies links and numbers.
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] ?? c);
-const day = (iso: string) => new Date(iso).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', year: 'numeric' });
-const plural = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-AU')} ${n === 1 ? one : many}`;
+const day = (iso: string, year = true) => new Date(iso).toLocaleDateString('en-AU', { day: 'numeric', month: 'short', ...(year ? { year: 'numeric' } : {}) });
+const n = (x: number) => x.toLocaleString('en-AU');
+const who = (s: SnapSave) => (s.author ? `@${esc(s.author)}` : 'a post');
+const postLink = (s: SnapSave, text?: string) => `<a class="kbg-link" href="${esc(s.link)}" target="_blank" rel="noopener">${text ?? who(s)}</a>`;
 
-function bars(title: string, items: Topic[], total: number): string {
-  if (items.length === 0) return `<div class="kbg-stack" data-gap="3"><h3 class="kbg-heading-16">${title}</h3><p class="kbg-caption">No labelled saves.</p></div>`;
-  const max = items[0].count;
-  return `<div class="kbg-stack" data-gap="3"><h3 class="kbg-heading-16">${title}</h3><ul class="kbg-bar-list">${items.map((t) => `
-    <li class="kbg-bar"><span class="kbg-bar-label">${esc(t.name)}</span><span class="kbg-bar-value kbg-numeric">${t.count} · ${Math.round((100 * t.count) / total)}%</span>
-      <span class="kbg-bar-track"><span class="kbg-bar-fill" style="inline-size:${((100 * t.count) / max).toFixed(1)}%"></span></span></li>`).join('')}
-  </ul></div>`;
+function threadBlock(v: DigestView, t: DigestView['threads'][number], mediaDir: string): string {
+  const shots = t.picks.map((p) => p.save).filter((s) => s.image).slice(0, 2)
+    .map((s) => `<img src="${pathToFileURL(path.join(mediaDir, s.image!)).href}" alt="Picture from ${who(s)}" loading="lazy">`).join('');
+  const older = t.older.length === 0 ? '' : `<span class="kbg-meta">Closest older saves: ${t.older.map((o) =>
+    `<a class="kbg-link" href="https://x.com/i/status/${esc(o.id)}" target="_blank" rel="noopener">@${esc(o.author ?? 'unknown')}</a>${o.posted ? ` (${new Date(o.posted).toLocaleDateString('en-AU', { month: 'short', year: 'numeric' })})` : ''}`).join(', ')}</span>`;
+  return `<li class="kbg-custom-thread">
+    <div class="kbg-stack" data-gap="4">
+      <span class="kbg-label"><span class="kbg-swatch kbg-series-${t.n}"></span>Thread ${t.n} · ${n(t.saves.length)} saves · ${t.groups.map((g) => esc(g.name)).join(', ')}</span>
+      <h3 class="kbg-heading-20">${esc(t.title)}</h3>
+      <p>${esc(t.summary)}</p>
+      <div class="kbg-custom-meta">${older}</div>
+      <ul class="kbg-custom-posts">${t.picks.map((p) => `<li>${postLink(p.save, `${who(p.save)}: ${esc(snippet(p.save))}`)}<p class="kbg-caption">${esc(p.note)}</p></li>`).join('')}</ul>
+    </div>
+    ${shots ? `<div class="kbg-custom-shots" data-count="${Math.min(2, t.picks.filter((p) => p.save.image).length)}">${shots}</div>` : '<div></div>'}
+  </li>`;
 }
 
-function pickCard(p: Pick, mediaDir: string): string {
-  const shown = p.media.slice(0, 2);
-  const img = (f: string) => pathToFileURL(path.join(mediaDir, f)).href;
-  const media = shown.map((m) => m.video
-    ? `<video src="${img(m.file)}"${m.poster ? ` poster="${img(m.poster)}"` : ''} muted loop playsinline preload="none" controls aria-label="Video from the save"></video>`
-    : `<img src="${img(m.file)}" alt="Image from the save" loading="lazy">`).join('');
-  return `<li class="kbg-custom-card">
-    ${media ? `<div class="kbg-custom-media" style="--n:${Math.max(1, shown.length)}">${media}</div>` : ''}
-    <div class="kbg-custom-text">
-      <a class="kbg-link" href="${esc(p.link)}" target="_blank" rel="noopener">${esc(p.author ? `@${p.author}` : 'Post')}</a>
-      <p class="kbg-caption">${esc(p.text)}</p>
-      ${p.liked ? '<span class="kbg-meta">Liked</span>' : ''}
-    </div></li>`;
-}
+export function digestPage(v: DigestView, mediaDir: string): string {
+  const { snap, words, stats } = v;
+  const week = `${day(snap.week.start, false)} to ${day(new Date(Date.parse(snap.week.end) - 1).toISOString())}`;
+  const coverage = snap.coverage === 'none'
+    ? `<p class="kbg-note">Trove has no save dates for this week. They start on ${snap.recordedFrom ? day(snap.recordedFrom) : 'the first sync'}.</p>`
+    : snap.coverage === 'partial' && snap.recordedFrom ? `<p class="kbg-note">Partial week: save dates start on ${day(snap.recordedFrom)}.</p>` : '';
 
-export function digestPage(d: Digest, mediaDir: string): string {
-  const week = `${day(d.week.start)} to ${day(new Date(Date.parse(d.week.end) - 1).toISOString())}`;
-  const lead = d.domains.slice(0, 2).map((t) => t.name);
-  const coverage = d.coverage === 'none'
-    ? `<p class="kbg-note">Trove has no save dates for this week. Save dates start on ${d.recordedFrom ? day(d.recordedFrom) : 'the first sync'}.</p>`
-    : d.coverage === 'partial' && d.recordedFrom
-      ? `<p class="kbg-note">This week is partial: save dates start on ${day(d.recordedFrom)}.</p>` : '';
-  const people = d.people.length === 0 ? '<p class="kbg-caption">No one had 2 or more saves this week.</p>'
-    : `<div class="kbg-table-wrap" data-numeric-col="2"><table><thead><tr><th scope="col">Person</th><th scope="col">Saves this week</th><th scope="col">Trusted source</th></tr></thead><tbody>${d.people.map((p) => `
-      <tr><td><a class="kbg-link" href="https://x.com/${esc(p.handle)}" target="_blank" rel="noopener">@${esc(p.handle)}</a></td><td class="kbg-numeric">${p.saves}</td><td>${p.trusted ? 'Yes' : ''}</td></tr>`).join('')}
-    </tbody></table></div>`;
-  const liked = d.liked.length === 0
-    ? '<p class="kbg-caption">You liked no saves this week. Mark saves with <code class="kbg-mono">ft trove review</code>.</p>'
-    : `<div><ul class="kbg-custom-cards">${d.liked.map((p) => pickCard(p, mediaDir)).join('')}</ul></div>`;
-  const trusted = d.trustedThisWeek.length ? `<p class="kbg-caption">New trusted sources: ${d.trustedThisWeek.map((h) => `@${esc(h)}`).join(', ')}.</p>` : '';
+  const apply = v.apply.length === 0 ? '' : `
+    <section class="kbg-section" aria-labelledby="apply">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="apply">Apply this week</h2>
+        <div><ol class="kbg-custom-apply">${v.apply.map((a) => `<li>
+          <h3 class="kbg-heading-16">${esc(a.title)}</h3>
+          <p>${esc(a.body)}</p>
+          <p class="kbg-meta">For ${esc(a.source)}${a.posts.length ? ` · from ${a.posts.map((s) => postLink(s)).join(', ')}` : ''}</p>
+        </li>`).join('')}</ol></div>
+      </div>
+    </section>`;
+
+  const tries = v.tries.length === 0 ? '' : `
+    <section class="kbg-section" aria-labelledby="try">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="try">Try</h2>
+        <div class="kbg-table-wrap"><table><thead><tr><th scope="col">What</th><th scope="col">Why it fits you</th><th scope="col">From</th></tr></thead><tbody>
+        ${v.tries.map((t) => `<tr><td><a class="kbg-link" href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.what)}</a></td><td>${esc(t.why)}</td><td>${postLink(t.save)}</td></tr>`).join('')}
+        </tbody></table></div>
+      </div>
+    </section>`;
+
+  const reads = v.articles.length === 0 ? '' : `
+    <section class="kbg-section" aria-labelledby="read">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="read">Read later · ${n(stats.readMinutes)} min in total (e)</h2>
+        <div class="kbg-table-wrap" data-numeric-col="3"><table><thead><tr><th scope="col">Article</th><th scope="col">Thread</th><th scope="col">Minutes (e)</th></tr></thead><tbody>
+        ${v.articles.map((a) => `<tr><td>${postLink(a.save, esc(a.title))} <span class="kbg-meta">${who(a.save)}</span></td><td>${a.thread ?? ''}</td><td class="kbg-numeric">${a.minutes}</td></tr>`).join('')}
+        </tbody></table></div>
+      </div>
+    </section>`;
+
+  const slop = v.slop.length === 0 ? '' : `
+    <section class="kbg-section" aria-labelledby="slop">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="slop">Check before you trust</h2>
+        <div><ul class="kbg-custom-posts">${v.slop.map((s) => `<li>${postLink(s.save)}<p class="kbg-caption">${esc(s.why)}</p></li>`).join('')}</ul></div>
+      </div>
+    </section>`;
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Week of ${esc(day(d.week.start))} · Trove digest</title>
+<title>Week of ${esc(day(snap.week.start))} · Trove digest</title>
 <link rel="stylesheet" href="https://design.kasada.dev/kasada-brand.css">
 <style>
-  .kbg-custom-topics { display: grid; gap: var(--kbg-space-8); grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
-  .kbg-custom-cards { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--kbg-space-6);
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr)); }
-  .kbg-custom-card { display: grid; align-content: start; gap: var(--kbg-space-3); border: 1px solid var(--kbg-border-subtle);
-    border-radius: var(--kbg-radius); padding: var(--kbg-space-3); background: var(--kbg-surface-primary); }
-  .kbg-custom-media { display: grid; gap: var(--kbg-space-1); grid-template-columns: repeat(var(--n, 1), 1fr);
-    border-radius: var(--kbg-radius-small); overflow: hidden; background: var(--kbg-surface-secondary); }
-  .kbg-custom-media img, .kbg-custom-media video { display: block; width: 100%; height: 200px; object-fit: cover; }
-  .kbg-custom-text { display: grid; gap: var(--kbg-space-1); overflow-wrap: anywhere; }
-  .kbg-custom-text p { margin: 0; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .kbg-custom-page { display: grid; gap: var(--kbg-space-16); }
+  .kbg-custom-apply { margin: 0; padding-inline-start: var(--kbg-space-5); display: grid; gap: var(--kbg-space-8);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); }
+  .kbg-custom-apply > li { display: grid; gap: var(--kbg-space-2); align-content: start; }
+  .kbg-custom-apply p { margin: 0; }
+  .kbg-custom-glance { display: grid; gap: var(--kbg-space-12); grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
+  .kbg-custom-threads { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--kbg-space-16); }
+  .kbg-custom-thread { display: grid; gap: var(--kbg-space-8); grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
+  .kbg-custom-thread p { margin: 0; }
+  .kbg-custom-shots { display: grid; gap: var(--kbg-space-3); }
+  .kbg-custom-shots img { display: block; width: 100%; max-height: 280px; object-fit: cover; border-radius: var(--kbg-radius); border: 1px solid var(--kbg-border-subtle); }
+  .kbg-custom-posts { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--kbg-space-4); }
+  .kbg-custom-posts li { display: grid; gap: var(--kbg-space-1); }
+  .kbg-custom-posts p { margin: 0; }
+  .kbg-custom-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--kbg-space-2) var(--kbg-space-3); }
+  .kbg-custom-map a:focus-visible circle { outline: 2px solid var(--kbg-focus); }
+  .kbg-custom-maplist { list-style: none; }
+  .kbg-custom-maplist summary { cursor: pointer; font-weight: 500; }
+  .kbg-custom-maplist, .kbg-custom-maplist ul { margin: 0; padding-inline-start: var(--kbg-space-5); display: grid; gap: var(--kbg-space-2); }
+  .kbg-custom-mapwide { display: block; }
+  .kbg-custom-mapnarrow { display: none; }
   .kbg-custom-theme { display: flex; gap: var(--kbg-space-2); }
+  @media (max-width: 760px) {
+    .kbg-custom-glance, .kbg-custom-thread { grid-template-columns: 1fr; }
+    .kbg-custom-mapwide { display: none; }
+    .kbg-custom-mapnarrow { display: block; }
+  }
 </style>
 </head>
 <body class="kbg-report" data-theme="light">
@@ -78,43 +122,58 @@ export function digestPage(d: Digest, mediaDir: string): string {
       <button class="kbg-button" data-variant="tertiary" data-value="dark" aria-pressed="false">Dark</button>
     </div>
   </header>
-  <main>
+  <main class="kbg-custom-page">
     <section class="kbg-section">
-      <div class="kbg-stack" data-gap="6">
-        <div class="kbg-stack" data-gap="2">
+      <div class="kbg-stack" data-gap="8">
+        <div class="kbg-stack" data-gap="4">
           <span class="kbg-label">Trove weekly digest · ${esc(week)}</span>
-          <h1 class="kbg-title">${d.saves === 0 ? 'No saves recorded this week' : `You saved ${plural(d.saves, 'post')}${lead.length ? `, mostly ${esc(lead.join(' and '))}` : ''}`}</h1>
+          <h1 class="kbg-title">${esc(words.headline)}</h1>
+          <p class="kbg-lede">${esc(words.lede)}</p>
           ${coverage}
         </div>
         <dl class="kbg-stat-strip">
-          <div class="kbg-stat"><dt class="kbg-stat-label">X saves</dt><dd class="kbg-stat-value kbg-numeric">${d.saves.toLocaleString('en-AU')}</dd></div>
-          <div class="kbg-stat"><dt class="kbg-stat-label">People with 2 or more saves</dt><dd class="kbg-stat-value kbg-numeric">${d.people.length}</dd></div>
-          <div class="kbg-stat"><dt class="kbg-stat-label">Notes created</dt><dd class="kbg-stat-value kbg-numeric">${d.notes.toLocaleString('en-AU')}</dd></div>
-          <div class="kbg-stat"><dt class="kbg-stat-label">Liked this week</dt><dd class="kbg-stat-value kbg-numeric">${d.liked.length}</dd></div>
+          <div class="kbg-stat"><dt class="kbg-stat-label">X saves</dt><dd class="kbg-stat-value kbg-numeric">${n(stats.saves)}</dd><dd class="kbg-stat-detail">${n(stats.inThreads)} in ${v.threads.length} ${v.threads.length === 1 ? 'thread' : 'threads'}</dd></div>
+          <div class="kbg-stat"><dt class="kbg-stat-label">Articles</dt><dd class="kbg-stat-value kbg-numeric">${n(stats.articles)}</dd><dd class="kbg-stat-detail">${n(stats.readMinutes)} min to read (e)</dd></div>
+          <div class="kbg-stat"><dt class="kbg-stat-label">New people</dt><dd class="kbg-stat-value kbg-numeric">${n(stats.newPeople)}</dd><dd class="kbg-stat-detail">2 or more saves, none before</dd></div>
+          <div class="kbg-stat"><dt class="kbg-stat-label">Notes created</dt><dd class="kbg-stat-value kbg-numeric">${n(stats.notes)}</dd><dd class="kbg-stat-detail">count only</dd></div>
         </dl>
       </div>
     </section>
-    <section class="kbg-section" aria-labelledby="topics">
-      <h2 class="kbg-heading-20" id="topics">What you saved about</h2>
-      <div class="kbg-custom-topics">${bars('Area of each save', d.domains, d.saves)}</div>
-      ${d.estimatedAreas ? `<p class="kbg-caption">${d.estimatedAreas === d.saves ? `All ${d.saves} areas are` : `${plural(d.estimatedAreas, 'area')} of ${d.saves} are`} estimated: each comes from the 5 most similar older saves. In a test on 500 older saves, the estimate matched ft's own label 72% of the time.</p>` : ''}
+    ${apply}
+    <section class="kbg-section" aria-labelledby="glance">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="glance">The week at a glance</h2>
+        <div class="kbg-custom-glance">
+          ${dayChart(v)}
+          <div class="kbg-stack" data-gap="3">
+            <h3 class="kbg-heading-16">People you saved from most</h3>
+            <ul class="kbg-bar-list">${v.authors.map((a) => `<li class="kbg-bar"><span class="kbg-bar-label"><a class="kbg-link" href="https://x.com/${esc(a.handle)}" target="_blank" rel="noopener">@${esc(a.handle)}</a>${a.before === 0 ? ' · new' : ''}</span><span class="kbg-bar-value kbg-numeric">${a.saves}</span>
+              <span class="kbg-bar-track"><span class="kbg-bar-fill" style="inline-size:${((100 * a.saves) / Math.max(1, v.authors[0]?.saves ?? 1)).toFixed(1)}%"></span></span>${a.note ? `<span class="kbg-meta">${esc(a.note)}</span>` : ''}</li>`).join('')}</ul>
+          </div>
+        </div>
+      </div>
     </section>
-    <section class="kbg-section" aria-labelledby="picks">
-      <h2 class="kbg-heading-20" id="picks">Newest saves with pictures</h2>
-      ${d.picks.length ? `<div><ul class="kbg-custom-cards">${d.picks.map((p) => pickCard(p, mediaDir)).join('')}</ul></div>` : '<p class="kbg-caption">No saves with pictures this week.</p>'}
+    <section class="kbg-section" aria-labelledby="map">
+      <div class="kbg-stack" data-gap="6">
+        <h2 class="kbg-heading-24" id="map">Map of the week</h2>
+        <p class="kbg-caption">Each dot is one post: point at it to read it, click to open it on X.</p>
+        <div class="kbg-custom-mapwide">${mapSvg(v)}</div>
+        <div class="kbg-custom-mapnarrow">${mapList(v)}</div>
+      </div>
     </section>
-    <section class="kbg-section" aria-labelledby="people">
-      <h2 class="kbg-heading-20" id="people">People you saved from most</h2>
-      <div>${people}</div>
+    <section class="kbg-section" aria-labelledby="threads">
+      <div class="kbg-stack" data-gap="8">
+        <h2 class="kbg-heading-24" id="threads">The threads</h2>
+        <div><ol class="kbg-custom-threads">${v.threads.map((t) => threadBlock(v, t, mediaDir)).join('')}</ol></div>
+      </div>
     </section>
-    <section class="kbg-section" aria-labelledby="liked">
-      <h2 class="kbg-heading-20" id="liked">Liked this week</h2>
-      <div class="kbg-stack" data-gap="3">${liked}${trusted}</div>
-    </section>
+    ${tries}
+    ${reads}
+    ${slop}
   </main>
   <footer class="kbg-footer">
     <img src="https://design.kasada.dev/brand/kasada-logomark.svg" alt="">
-    <span class="kbg-meta">Made on this Mac from Trove · ${esc(day(new Date().toISOString()))}</span>
+    <span class="kbg-meta">Made on this Mac from Trove · ${esc(day(snap.made))} · words by an agent that read the posts</span>
   </footer>
 </div>
 <script>
